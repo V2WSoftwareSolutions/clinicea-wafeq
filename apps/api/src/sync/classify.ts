@@ -149,6 +149,15 @@ export function receiptAllocations(p: CliniceaPayment, amountFils: number) {
   return merge(out);
 }
 
+/**
+ * How a receipt goes to Wafeq: the part allocated to bills, and the rest kept as a customer advance
+ * (Wafeq has no unallocated payment; live test 2026-12-04: 500 paid, 475 due -> HTTP 400).
+ */
+export function splitReceipt(amountFils: number, allocatedFils: number): { invoiceFils: number; advanceFils: number } {
+  const invoiceFils = Math.max(0, Math.min(amountFils, allocatedFils));
+  return { invoiceFils, advanceFils: amountFils - invoiceFils };
+}
+
 /** The advance used later: positive allocations beyond the amount paid (after a cancellation). */
 export function advanceAllocations(p: CliniceaPayment, amountFils: number) {
   let left = amountFils;

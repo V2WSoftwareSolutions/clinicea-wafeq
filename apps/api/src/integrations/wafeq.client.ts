@@ -77,11 +77,18 @@ export interface WafeqPaymentInput {
   credit_note_payments?: { credit_note: string; amount: number; amount_to_pcy: number }[];
   /** Money received from a supplier against a debit note (refund of a return). */
   debit_note_payments?: { debit_note: string; amount: number; amount_to_pcy: number }[];
+  /**
+   * Customer advance (payments_create): one object; Wafeq auto-generates a matching credit note whose
+   * id is returned "for later applications or refunds". A payment reconciles against one list only:
+   * amount must equal the lines of the list that is set.
+   */
+  credit_notes?: { amount: number; currency?: string }[];
   cost_center?: string | null;
 }
 
-export interface WafeqPayment extends WafeqPaymentInput {
+export interface WafeqPayment extends Omit<WafeqPaymentInput, 'credit_notes'> {
   id: string;
+  credit_notes?: { id: string; credit_note_number?: string; amount: number }[];
 }
 
 export interface WafeqContactInput {

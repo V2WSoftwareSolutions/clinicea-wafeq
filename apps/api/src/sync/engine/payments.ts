@@ -2,7 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { DependencyError, SyncError } from '../../common/errors';
 import { fmt, fromFils, toFils } from '../../common/money';
 import type { CliniceaPayment } from '../../integrations/clinicea.types';
-import { advanceAllocations, classifyPayment, localDate, paymentHash, receiptAllocations, refundAllocations } from '../classify';
+import type { WafeqPayment } from '../../integrations/wafeq.client';
+import { advanceAllocations, classifyPayment, localDate, paymentHash, receiptAllocations, refundAllocations, splitReceipt } from '../classify';
 import { Outcome, step, SyncContext } from '../sync-context';
 import { paymentAccount } from '../transform';
 import { ContactSync } from './contacts';
@@ -42,7 +43,10 @@ export class PaymentSync {
       const sameMoney = toFils(existing.amount ?? 0) === Math.abs(toFils(p.PaymentPaidAmt)) * (kind === 'REFUND' ? -1 : 1);
       const sameDay = existing.docDate?.toISOString().slice(0, 10) === payDate;
       if (sameMoney && sameDay) {
-        const used = kind === 'REFUND' ? 0 : await this.applyAdvanceUse(ctx, p, Math.abs(toFils(p.PaymentPaidAmt)), payDate);
+        const used =
+          kind === 'REFUND'
+            ? 0
+            : (await this.applyAdvanceUse(ctx, p, Math.abs(toFils(p.PaymentPaidAmt)), payDate)) + (await this.applyOwnAdvance(ctx, p, existing.externalId, Math.abs(toFils(p.PaymentPaidAmt)), payDate));
         await this.links.mark(existing.id, { sourceHash: hash });
         return { status: 'SUCCEEDED', summary: used ? `Advance of ${fmt(used)} ${ctx.currency} from ${p.PaymentReceiptNo} applied to a new bill` : 'Already in Wafeq; allocations updated', reference: p.PaymentReceiptNo, wafeqRef: existing.wafeqId };
       }
@@ -50,6 +54,7 @@ export class PaymentSync {
       await ctx.wafeq.deletePayment(existing.wafeqId, this.links.key(ctx, 'delete-payment', p.ID, existing.sourceHash ?? ''));
       step(ctx, 'wafeq.deletePayment', { id: existing.wafeqId, reason: 'edited in Clinicea' });
       await this.links.mark(existing.id, { wafeqStatus: 'DELETED' });
+      await this.removeAdvance(ctx, p.ID, existing.sourceHash ?? '');
     } else if (ctx.settings.syncStartDate && payDate && payDate < ctx.settings.syncStartDate.toISOString().slice(0, 10)) {
       return { status: 'SKIPPED', summary: `Payment dated ${payDate}, before the sync start date`, reference: p.PaymentReceiptNo };
     }
@@ -62,6 +67,8 @@ export class PaymentSync {
     // bill adds a positive line there. The cash is booked where it was first received; the advance
     // is the cancelled invoice's open credit note, applied to the new bill (applyAdvanceUse).
     const allocations = kind === 'REFUND' ? refundAllocations(p) : receiptAllocations(p, amountFils);
+    let advanceFils = 0;
+    let advanceOnMain = false;
 
     // Wafeq keeps a deleted payment's external_id reserved: a replacement gets a versioned one.
     const externalId = existing ? `${ext.payment(p.ID)}-${hash.slice(0, 8)}` : ext.payment(p.ID);
@@ -107,8 +114,19 @@ export class PaymentSync {
       }
       const allocated = invPays.reduce((s, x) => s + toFils(x.amount), 0);
       if (allocated > amountFils) throw new SyncError('VALIDATION', 'ALLOCATION_EXCEEDS_PAYMENT', `Payment ${p.PaymentReceiptNo} allocates ${fmt(allocated)} but only ${fmt(amountFils)} was received.`);
-      if (allocated < amountFils) ctx.warnings.push('UNALLOCATED_AMOUNT_KEPT_AS_CREDIT');
-      if (invPays.length) body.invoice_payments = invPays;
+      // Wafeq has no unallocated payment: amount must equal the lines of the list that is set. Money
+      // beyond the bills (an overpayment, or a deposit before any bill) is a customer advance, a
+      // payment with credit_notes:[{amount}] whose auto-generated credit note later pays a bill or a refund.
+      const split = splitReceipt(amountFils, allocated);
+      if (invPays.length) {
+        body.invoice_payments = invPays;
+        body.amount = fromFils(split.invoiceFils);
+        advanceFils = split.advanceFils;
+      } else {
+        body.credit_notes = [{ amount: fromFils(amountFils) }];
+        advanceOnMain = true;
+      }
+      if (split.advanceFils > 0) ctx.warnings.push('UNALLOCATED_AMOUNT_KEPT_AS_CREDIT');
     }
     if (!contact) contact = await this.contacts.paymentContact(ctx, p);
     body.contact = contact;
@@ -116,6 +134,21 @@ export class PaymentSync {
     if (!wp) {
       wp = await ctx.wafeq.createPayment(body, this.links.key(ctx, 'create-payment', p.ID, hash));
       step(ctx, 'wafeq.createPayment', { id: wp.id, amount: body.amount, invoices: body.invoice_payments?.length ?? 0, creditNotes: body.credit_note_payments?.length ?? 0 });
+    }
+    if (advanceOnMain) {
+      await this.recordAdvance(ctx, p, wp, amountFils, contact, body.date);
+    } else if (advanceFils > 0) {
+      const advExt = `${externalId}-adv`;
+      let ap = await ctx.wafeq.findPayment(advExt);
+      if (!ap) {
+        ap = await ctx.wafeq.createPayment(
+          { amount: fromFils(advanceFils), currency: ctx.currency, date: body.date, paid_through_account: account, contact, reference: body.reference, external_id: advExt, credit_notes: [{ amount: fromFils(advanceFils) }] },
+          this.links.key(ctx, 'create-advance', p.ID, hash),
+        );
+        step(ctx, 'wafeq.createPayment(advance)', { id: ap.id, amount: fromFils(advanceFils) });
+      }
+      await this.links.save(ctx, 'PAYMENT', `${p.ID}:advance`, { id: ap.id, external_id: advExt, status: 'POSTED' }, { sourceHash: hash, amount: advanceFils, clinicId: p.OrganisationID, docDate: body.date, reference: `${p.PaymentReceiptNo ?? ''} (advance)`, contact });
+      await this.recordAdvance(ctx, p, ap, advanceFils, contact, body.date);
     }
     if (kind !== 'REFUND') await this.applyAdvanceUse(ctx, p, amountFils, payDate);
     await this.links.save(ctx, 'PAYMENT', p.ID, { id: wp.id, external_id: externalId, status: 'POSTED' }, {
@@ -128,7 +161,9 @@ export class PaymentSync {
     });
     return {
       status: 'SUCCEEDED',
-      summary: `${kind === 'REFUND' ? 'Refund' : 'Payment'} ${p.PaymentReceiptNo ?? ''} of ${fmt(amountFils)} ${ctx.currency} recorded`,
+      summary:
+        `${kind === 'REFUND' ? 'Refund' : 'Payment'} ${p.PaymentReceiptNo ?? ''} of ${fmt(amountFils)} ${ctx.currency} recorded` +
+        (advanceOnMain ? ' as a customer advance' : advanceFils > 0 ? ` (${fmt(amountFils - advanceFils)} to bills, ${fmt(advanceFils)} kept as advance)` : ''),
       reference: p.PaymentReceiptNo,
       wafeqRef: wp.id,
     };
@@ -140,7 +175,60 @@ export class PaymentSync {
     await ctx.wafeq.deletePayment(link.wafeqId, this.links.key(ctx, 'delete-payment', paymentId, 'void'));
     await this.links.mark(link.id, { wafeqStatus: 'DELETED' });
     step(ctx, 'wafeq.deletePayment', { id: link.wafeqId, why });
+    await this.removeAdvance(ctx, paymentId, 'void');
     return { status: 'SUCCEEDED', summary: `Payment ${reference ?? link.reference ?? ''} removed from Wafeq (${why})`, reference: reference ?? link.reference ?? undefined, wafeqRef: link.wafeqId };
+  }
+
+  /** Records the credit note Wafeq generated for a customer advance, so refunds and later bills can use it. */
+  private async recordAdvance(ctx: SyncContext, p: CliniceaPayment, wp: WafeqPayment, fils: number, contact: string | null, date: string) {
+    const cn = wp.credit_notes?.[0];
+    if (!cn?.id) {
+      throw new SyncError('VALIDATION', 'ADVANCE_CREDIT_NOTE_MISSING', `Wafeq recorded the advance from ${p.PaymentReceiptNo} (payment ${wp.id}) but returned no credit note for it; check the payment in Wafeq.`);
+    }
+    await this.links.save(ctx, 'CREDIT_NOTE', `${p.ID}:advance`, { id: cn.id, external_id: wp.external_id, status: 'OPEN' }, {
+      sourceHash: 'advance',
+      amount: fils,
+      clinicId: p.OrganisationID,
+      docDate: date,
+      reference: cn.credit_note_number ?? `${p.PaymentReceiptNo ?? ''} advance`,
+      contact,
+    });
+    step(ctx, 'advance.recorded', { creditNote: cn.id, amount: fmt(fils) });
+  }
+
+  /** Removes the advance part of a receipt (separate payment, if any) and marks its credit note gone. */
+  private async removeAdvance(ctx: SyncContext, paymentId: string, why: string) {
+    const ap = await this.links.get(ctx, 'PAYMENT', `${paymentId}:advance`);
+    if (ap && ap.wafeqStatus !== 'DELETED') {
+      await ctx.wafeq.deletePayment(ap.wafeqId, this.links.key(ctx, 'delete-advance', paymentId, why));
+      await this.links.mark(ap.id, { wafeqStatus: 'DELETED' });
+      step(ctx, 'wafeq.deletePayment(advance)', { id: ap.wafeqId });
+    }
+    const cn = await this.links.get(ctx, 'CREDIT_NOTE', `${paymentId}:advance`);
+    if (cn && cn.wafeqStatus !== 'DELETED') await this.links.mark(cn.id, { wafeqStatus: 'DELETED' });
+  }
+
+  /**
+   * A receipt's own advance used later on another bill: Clinicea moves part of the same receipt onto
+   * the new bill. The main Wafeq payment keeps its invoices; bills it doesn't cover are paid from the
+   * advance's credit note. Returns the amount applied.
+   */
+  private async applyOwnAdvance(ctx: SyncContext, p: CliniceaPayment, mainExternalId: string, amountFils: number, date: string | null): Promise<number> {
+    const adv = await this.links.get(ctx, 'CREDIT_NOTE', `${p.ID}:advance`);
+    if (!adv || adv.wafeqStatus === 'DELETED') return 0;
+    const main = await ctx.wafeq.findPayment(mainExternalId);
+    const covered = new Set((main?.invoice_payments ?? []).map((x) => x.invoice));
+    let applied = 0;
+    for (const a of receiptAllocations(p, amountFils)) {
+      const inv = await this.links.get(ctx, 'INVOICE', a.billId);
+      if (!inv || inv.wafeqStatus === 'DELETED') throw new DependencyError(`Invoice for bill ${a.billId} is not in Wafeq yet`, { entity: 'BILL', cliniceaId: a.billId });
+      if (covered.has(inv.wafeqId)) continue;
+      const before = await ctx.wafeq.getInvoice(inv.wafeqId);
+      await this.credits.apply(ctx, inv.wafeqId, adv.id, adv.wafeqId, date);
+      const after = await ctx.wafeq.getInvoice(inv.wafeqId);
+      applied += Math.max(0, toFils(before?.balance ?? 0) - toFils(after?.balance ?? 0));
+    }
+    return applied;
   }
 
   /** Clinicea has no get-payment-by-ID: read the payments of the bill(s) it belongs to, else use the event payload. */

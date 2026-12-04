@@ -149,3 +149,14 @@ describe('reconciliation VAT of an exchange bill (live, 2026-12-04)', () => {
     expect(billTaxTotal({ BillItems: [{ TaxAmount: -1.5 }, { TaxAmount: -175 }] })).toBe(176.5); // a return bill
   });
 });
+
+describe('overpayment, as found in the regression run of 2026-12-04', () => {
+  const { splitReceipt } = require('../../src/sync/classify');
+  it('500 received for a 475 balance: 475 to the invoice, 25 kept as a customer advance', () => {
+    expect(splitReceipt(50000, 47500)).toEqual({ invoiceFils: 47500, advanceFils: 2500 });
+  });
+  it('an exact payment has no advance; a deposit before any bill is all advance', () => {
+    expect(splitReceipt(100000, 100000)).toEqual({ invoiceFils: 100000, advanceFils: 0 });
+    expect(splitReceipt(30000, 0)).toEqual({ invoiceFils: 0, advanceFils: 30000 });
+  });
+});
