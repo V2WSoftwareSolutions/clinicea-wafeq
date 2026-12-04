@@ -22,29 +22,22 @@ Design, API research and decisions: see the analysis document (*Clinicea → Waf
 | Database | MySQL 8 (or MariaDB), Prisma 7 with the MariaDB/MySQL driver adapter | `apps/api/prisma` |
 | Queue | Redis + BullMQ 5 | `apps/api/src/sync` |
 | Dashboard | React 19, Vite, TypeScript | `apps/web/src` |
-| Mock Clinicea + Wafeq (tests and demo) | Express, following the published API schemas | `apps/api/test/mocks` |
 | Deployment | Docker, docker-compose, nginx | `docker-compose.yml`, `apps/*/Dockerfile` |
 
-## Try it in 5 minutes (sandbox, no real accounts)
+## Run locally
 
 Needs Node 22, MySQL 8 or MariaDB, and Redis running locally.
 
 ```bash
 npm install
 cp apps/api/.env.example apps/api/.env          # fill ENCRYPTION_KEY, JWT_SECRET, SEED_ADMIN_PASSWORD
-# point the API at the mock servers for the demo:
-#   CLINICEA_BASE_URL=http://127.0.0.1:4010   WAFEQ_BASE_URL=http://127.0.0.1:4020/v1
 cd apps/api
 npx prisma generate
 npx prisma migrate deploy
 npm run seed                                    # creates the first Super Admin
-npm run mock      # terminal 1: mock Clinicea :4010, mock Wafeq :4020, demo control :4011
-npm run dev       # terminal 2: API + workers on :3000
-npm run dev -w apps/web   # terminal 3 (from repo root): dashboard on http://localhost:5173
-npm run demo:setup        # creates "Demo Clinics (sandbox)" and sends realistic clinic activity
+npm run dev       # terminal 1: API + workers on :3000
+npm run dev -w apps/web   # terminal 2 (from repo root): dashboard on http://localhost:5173
 ```
-
-Demo activity includes paid, part-paid and unpaid bills, a cancellation, a return with a refund, and one bill with an unmapped tax code, which shows up as a failure you can fix on the Mappings tab and then retry.
 
 ## Production
 
@@ -115,12 +108,9 @@ A user can't see another clinic's data at all (it answers 404), and API keys nev
 ```bash
 cd apps/api
 npm test            # unit: money/VAT rounding, classification, mapping rules, security helpers
-npm run test:e2e    # 30 end-to-end scenarios against the real API, MySQL, Redis and BullMQ, with mock Clinicea/Wafeq
 ```
 
-The e2e suite uses the `cw_test` database and Redis DB 1, both wiped at start (override with `TEST_DATABASE_URL`, `TEST_REDIS_URL`). It covers all 21 scenarios in the brief plus: payment before its bill, one payment across two invoices, exchanges in both orders, re-issue on edit, quotations, bad webhook tokens and a missing VAT TRN.
-
-**Never point the tests or the demo at live accounts.**
+**Never point the tests at live accounts.**
 
 ## Troubleshooting in production
 

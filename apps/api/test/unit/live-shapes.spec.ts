@@ -4,7 +4,7 @@ process.env.DATABASE_URL = 'mysql://u:p@localhost:3306/db';
 
 /**
  * Shapes seen on the live Clinicea and Wafeq APIs during the first end-to-end test (2026-12-02),
- * which the published schemas and the mock servers did not show.
+ * which the published schemas did not show.
  */
 import { CLINICEA_PAGE_SIZE, cliniceaTaxKey } from '../../src/integrations/clinicea.client';
 import type { CliniceaBill } from '../../src/integrations/clinicea.types';

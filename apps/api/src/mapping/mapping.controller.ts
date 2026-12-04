@@ -200,7 +200,7 @@ export class MappingController {
 /** Asset accounts a purchase can be booked to: stock, prepayments, equipment. */
 const PURCHASE_ASSET_TYPES = ['INVENTORY', 'PREPAID_EXPENSES', 'PROPERTY_PLANT_AND_EQUIPMENT'];
 
-/** Wafeq tax rate as a percentage: the live API sends fractions (0.05), older data and the mock send percent (5). */
+/** Wafeq tax rate as a percentage: the live API sends fractions (0.05), older data may hold percent (5). */
 export function asPercent(rate: unknown): number {
   const n = Number(rate ?? 0);
   return n > 0 && n < 1 ? Math.round(n * 10_000) / 100 : n;
