@@ -7,6 +7,8 @@ process.env.DATABASE_URL = 'mysql://u:p@localhost:3306/db';
  * which the published schemas did not show.
  */
 import { CLINICEA_PAGE_SIZE, cliniceaTaxKey } from '../../src/integrations/clinicea.client';
+import { classifyBill as classifyLive } from '../../src/sync/classify';
+import { netBillItems } from '../../src/sync/transform';
 import type { CliniceaBill } from '../../src/integrations/clinicea.types';
 import { asPercent } from '../../src/mapping/mapping.rules';
 import { classifyBill, isTimezone, snapshotDates } from '../../src/sync/classify';
@@ -118,5 +120,24 @@ describe('clinic days from UTC timestamps', () => {
     expect(isTimezone('UTC')).toBe(true);
     expect(isTimezone('Mars/Olympus')).toBe(false);
     expect(isTimezone('IST')).toBe(false);
+  });
+});
+
+describe('exchange, as Clinicea recorded it on 2026-12-04', () => {
+  const gloves = { ItemID: 'g', ItemName: 'Test Gloves ClinicSync', BatchNo: '', SellingPrice: 30, TaxName: 'VAT', TaxRate: 5 };
+  it('the exchanged original is an exchange, not a cancellation; its negative twin stays an adjustment', () => {
+    expect(classifyLive({ ID: '7', BillType: 'Exchanged', BillStatus: 'Cancelled', BillTotal: 3706.5 })).toBe('EXCHANGED');
+    expect(classifyLive({ ID: '8', BillType: 'Exchanged', BillStatus: 'Cancelled', BillTotal: -3706.5, BillParentInvoiceNo: 'INV/ADS/2026/7' })).toBe('CANCELLED');
+  });
+  it('the new bill repeats the returned item as -1 and +1: they cancel out', () => {
+    const items = netBillItems([
+      { ...gloves, Quantity: -1, TotalAmount: -31.5, TaxAmount: -1.5 },
+      { ...gloves, Quantity: 1, TotalAmount: 31.5, TaxAmount: 1.5 },
+      { ItemID: 's', ItemName: 'Excessive sweating', Quantity: 1, SellingPrice: 3500, TotalAmount: 3675, TaxAmount: 175, TaxName: 'VAT - 5%', TaxRate: 5 },
+    ]);
+    expect(items.map((i) => [i.ItemName, i.Quantity, i.TotalAmount])).toEqual([['Excessive sweating', 1, 3675]]);
+  });
+  it('a sale and a refund line left in one bill is refused rather than guessed', () => {
+    expect(() => netBillItems([{ ...gloves, Quantity: -1, TotalAmount: -31.5 }, { ItemID: 's', ItemName: 'X', Quantity: 1, SellingPrice: 10, TotalAmount: 10 }])).toThrow(/positive and negative/);
   });
 });

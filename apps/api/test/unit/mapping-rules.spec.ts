@@ -16,6 +16,7 @@ import {
   purchaseAccountOptions,
   purchaseLookupsFrom,
   taxRateOption,
+  taxesFromBills,
 } from '../../src/mapping/mapping.rules';
 import { buildLines, MappingSet, placeOfSupplyFor } from '../../src/sync/transform';
 
@@ -79,6 +80,11 @@ describe('mapping rules', () => {
     expect(taxRateOption({ id: 'w', name: 'VAT', rate: '0.05' })).toEqual({ id: 'w', label: 'VAT (5%)', rate: 5 });
     expect(cliniceaTaxRate('5%')).toBe(5);
     expect(cliniceaTaxRate(undefined)).toBe(0);
+  });
+
+  it('offers taxes found on bills that the Clinicea tax list lacks (product "VAT", live 2026-12-04)', () => {
+    const bill = { BillItems: [{ TaxID: undefined, TaxName: 'VAT - 5%', TaxRate: 5 }, { TaxID: 'tx-prod', TaxName: 'VAT', TaxRate: 5 }, { TaxName: '', TaxRate: 0 }] };
+    expect(taxesFromBills(new Set(['name:VAT - 5%']), [bill, null])).toEqual([{ id: 'tx-prod', name: 'VAT', rate: 5 }]);
   });
 
   it('builds Clinicea lookups from what was already synced', () => {

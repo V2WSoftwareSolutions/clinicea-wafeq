@@ -145,6 +145,7 @@ export class JobsService {
       });
       this.log.log({ msg: `${job.entity} ${job.reference ?? job.cliniceaId}: ${outcome.status}`, outcome: outcome.status, wafeqRef: outcome.wafeqRef, durationMs: Date.now() - started, warnings: ctx.warnings.length || undefined });
       await this.redis.client.del(`failures:${job.tenantId}`);
+      await this.closeSuperseded(job.id, job.tenantId, job.entity, job.cliniceaId, outcome.summary);
       await this.releaseDependents(job.tenantId, job.entity, job.cliniceaId);
       if (after.rerun) await this.enqueue(job.tenantId, job.entity, job.cliniceaId, 'DEPENDENCY', { reference: job.reference ?? undefined, context: job.context as Record<string, unknown> });
     } catch (raw) {
@@ -271,6 +272,19 @@ export class JobsService {
       this.log.warn(`Circuit opened for tenant ${tenantId}`);
       await this.audit.record('sync.circuit_opened', { tenantId, details: { pauseMinutes: env().CIRCUIT_PAUSE_MINUTES } });
     }
+  }
+
+  /**
+   * The record is now in Wafeq: earlier failed attempts at it (e.g. a second job a waiting payment
+   * created for its bill) no longer need anyone. Left FAILED they inflate the failure count and
+   * invite a pointless retry, so they are closed as skipped, pointing at the job that succeeded.
+   */
+  private async closeSuperseded(jobId: string, tenantId: string, entity: Entity, cliniceaId: string, summary: string) {
+    const r = await this.prisma.syncJob.updateMany({
+      where: { tenantId, entity, cliniceaId, status: { in: ['FAILED', 'DEAD'] }, NOT: { id: jobId } },
+      data: { status: 'SKIPPED', activeLock: null, result: { summary: `Superseded: a later job synced this record (${summary})`, supersededBy: jobId }, finishedAt: new Date() },
+    });
+    if (r.count) this.log.log({ msg: `Closed ${r.count} earlier failed job(s) for ${entity} ${cliniceaId}`, count: r.count });
   }
 
   private async releaseDependents(tenantId: string, entity: Entity, cliniceaId: string) {

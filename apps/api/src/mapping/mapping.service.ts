@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma.service';
 import { RedisService } from '../common/redis.service';
-import type { CliniceaVoucher } from '../integrations/clinicea.types';
+import type { CliniceaBillItem, CliniceaVoucher } from '../integrations/clinicea.types';
 import { ConnectionsService, wafeqLookupsKey } from '../integrations/connections.service';
 import {
   accountOption,
@@ -21,6 +21,7 @@ import {
   purchaseLookupsFrom,
   PurchaseTaxRowInput,
   taxRateOption,
+  taxesFromBills,
 } from './mapping.rules';
 
 export interface MappingsInput {
@@ -158,7 +159,10 @@ export class MappingService {
     );
     return {
       clinics: [...clinics.map((x) => ({ id: x.ID, name: x.Name || x.OrganisationName || x.ID })), ...fromBills.map(([id, name]) => ({ id, name }))],
-      taxes: taxes.map((t) => ({ id: t.ID, name: t.Name ?? t.ID, rate: cliniceaTaxRate(t.TaxPercentage) })),
+      taxes: [
+        ...taxes.map((t) => ({ id: t.ID, name: t.Name ?? t.ID, rate: cliniceaTaxRate(t.TaxPercentage) })),
+        ...taxesFromBills(new Set(taxes.map((t) => t.ID)), seenBills.map((s) => s.raw as { BillItems?: CliniceaBillItem[] } | null)),
+      ],
       paymentModes: paymentModesFrom(seenPayments.map((s) => s.raw as { PaymentMode?: string } | null)),
       ...(await this.purchaseLookups(tenantId)),
     };

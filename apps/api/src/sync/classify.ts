@@ -31,6 +31,10 @@ export function classifyBill(b: CliniceaBill): BillKind {
   // it, so it must become a credit note (bad debt) against the original invoice.
   if (/adjust/.test(type) && Number(b.BillTotal ?? 0) < 0 && (/writ/.test(status) || /writ/i.test(b.AdjustmentReason ?? ''))) return 'WRITE_OFF';
   if (/adjust/.test(type) && Number(b.BillTotal ?? 0) < 0) return 'CANCELLED';
+  // An exchanged original keeps a positive total, BillType "Exchanged" and BillStatus "Cancelled"
+  // (live data, 2026-12-04): it is an exchange, whose credit goes to the new bill, not a plain cancel.
+  // Its negative counterpart (BillType "Exchanged", total < 0, names the original) stays an adjustment.
+  if (/exchang/.test(type) && Number(b.BillTotal ?? 0) >= 0) return 'EXCHANGED';
   if (/cancel|void/.test(status)) return 'CANCELLED';
   if (/exchang/.test(status)) return 'EXCHANGED';
   if (/return|refund|credit/.test(type) || /return|refund/.test(status) || (Number(b.BillTotal ?? 0) < 0 && !!b.BillParentID)) return 'RETURN';

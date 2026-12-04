@@ -84,9 +84,40 @@ export function taxRate(m: MappingSet, item: CliniceaBillItem): string | null {
  * exactly to the fil, the line becomes quantity 1 with "x N" in the description, so the Wafeq total
  * equals the Clinicea total exactly.
  */
+/**
+ * Nets lines for the same item, batch, price and tax. The new bill of an exchange repeats each
+ * returned item as a -1 line next to a +1 line (live data, 2026-12-04); summed by size they would
+ * count twice. Pairs that cancel out are dropped; anything else keeps its net quantity and amounts.
+ */
+export function netBillItems(items: CliniceaBillItem[]): CliniceaBillItem[] {
+  const groups = new Map<string, CliniceaBillItem>();
+  const order: string[] = [];
+  for (const i of items) {
+    const key = [i.ItemID ?? i.ItemName, i.BatchNo ?? '', Number(i.SellingPrice ?? 0), cliniceaTaxKey(i) ?? '', Number(i.TaxRate ?? 0)].join('|');
+    const g = groups.get(key);
+    if (!g) {
+      groups.set(key, { ...i });
+      order.push(key);
+      continue;
+    }
+    g.Quantity = Number(g.Quantity ?? 1) + Number(i.Quantity ?? 1);
+    g.TotalAmount = fromFils(toFils(g.TotalAmount ?? 0) + toFils(i.TotalAmount ?? 0));
+    g.TaxAmount = fromFils(toFils(g.TaxAmount ?? 0) + toFils(i.TaxAmount ?? 0));
+    g.DiscountAmount = fromFils(toFils(g.DiscountAmount ?? 0) + toFils(i.DiscountAmount ?? 0));
+    g.ItemTotal = g.TotalAmount;
+  }
+  const out = order.map((k) => groups.get(k)!).filter((g) => Number(g.Quantity ?? 0) !== 0 || toFils(g.TotalAmount ?? 0) !== 0);
+  // Mixed signs left over (a refund line inside a sale) can't be one Wafeq document: stop, don't guess.
+  const signs = new Set(out.map((g) => Math.sign(toFils(g.TotalAmount ?? 0))).filter((s) => s !== 0));
+  if (signs.size > 1) {
+    throw new SyncError('VALIDATION', 'MIXED_SIGN_LINES', `Bill has both positive and negative lines after netting (${out.map((g) => `${g.ItemName} ${g.Quantity}`).join(', ')}). Review it in Clinicea.`);
+  }
+  return out;
+}
+
 export function buildLines(bill: CliniceaBill, m: MappingSet, country = 'AE'): BuiltLines {
   const clinic = clinicMapping(m, bill.OrganisationID);
-  const items = bill.BillItems ?? [];
+  const items = netBillItems(bill.BillItems ?? []);
   if (!items.length) throw new SyncError('VALIDATION', 'NO_ITEMS', `Bill ${bill.InvoiceNo} has no items.`);
 
   const lines: WafeqLineItem[] = [];

@@ -1,4 +1,5 @@
-import type { CliniceaVoucher } from '../integrations/clinicea.types';
+import { cliniceaTaxKey } from '../integrations/clinicea.client';
+import type { CliniceaBillItem, CliniceaVoucher } from '../integrations/clinicea.types';
 import { placeOfSupplyFor } from '../sync/transform';
 
 /**
@@ -106,6 +107,23 @@ export function clinicsFromBills(knownIds: Set<string>, bills: ({ OrganisationID
     if (b?.OrganisationID && !knownIds.has(b.OrganisationID)) found.set(b.OrganisationID, b.OrganisationName || b.OrganisationID);
   }
   return [...found];
+}
+
+/**
+ * Taxes on bills already read that Clinicea's tax list doesn't include, as dropdown rows. Products
+ * can carry a tax that is not in the tax list (live data, 2026-12-04: services "VAT - 5%", products
+ * "VAT"); without this a bill failing with TAX_NOT_MAPPED had nothing to map on the Mappings screen.
+ */
+export function taxesFromBills(knownIds: Set<string>, bills: ({ BillItems?: CliniceaBillItem[] } | null)[]) {
+  const found = new Map<string, { id: string; name: string; rate: number }>();
+  for (const b of bills) {
+    for (const i of b?.BillItems ?? []) {
+      const key = cliniceaTaxKey(i);
+      if (!key || knownIds.has(key) || found.has(key)) continue;
+      found.set(key, { id: key, name: i.TaxName?.trim() || key, rate: Number(i.TaxRate ?? 0) });
+    }
+  }
+  return [...found.values()];
 }
 
 /** Payment modes seen on synced payments, or the defaults when none were seen yet. */

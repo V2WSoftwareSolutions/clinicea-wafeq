@@ -12,6 +12,8 @@ export interface CliniceaBillItem {
   ItemCode?: string;
   ItemCategory?: string;
   ItemType?: string;
+  /** Inventory lines: the stock batch the item came from. */
+  BatchNo?: string;
   Quantity?: number;
   SellingPrice?: number;
   DiscountAmount?: number;
