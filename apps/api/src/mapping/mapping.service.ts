@@ -1,7 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma.service';
+import { RedisService } from '../common/redis.service';
 import type { CliniceaVoucher } from '../integrations/clinicea.types';
-import { ConnectionsService } from '../integrations/connections.service';
+import { ConnectionsService, wafeqLookupsKey } from '../integrations/connections.service';
 import {
   accountOption,
   ClinicRowInput,
@@ -31,13 +32,19 @@ export interface MappingsInput {
   purchaseTaxes?: PurchaseTaxRowInput[];
 }
 
+const LOOKUP_CACHE_SECONDS = 300;
+
 /** Reads and saves a tenant's mappings, and builds the dropdown lists from Wafeq and Clinicea. */
 @Injectable()
 export class MappingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly connections: ConnectionsService,
+    private readonly redis: RedisService,
   ) {}
+
+  /** In-flight lookups per tenant: two screens opening at once share one set of Wafeq calls. */
+  private readonly loading = new Map<string, Promise<unknown>>();
 
   async get(tenantId: string) {
     const [clinics, taxes, income, paymentModes, expenseAccounts, purchaseTaxes] = await Promise.all([
@@ -91,8 +98,27 @@ export class MappingService {
     return this.get(tenantId);
   }
 
-  /** Live dropdown values from Wafeq (no hardcoded IDs). */
-  async wafeqLookups(tenantId: string) {
+  /**
+   * Live dropdown values from Wafeq (no hardcoded IDs). One load is 8+ Wafeq calls, so it is cached
+   * for a few minutes per tenant; otherwise opening Mappings and Settings a few times used up the
+   * tenant's Wafeq budget (shared with the sync). `fresh` skips the cache.
+   */
+  async wafeqLookups(tenantId: string, fresh = false) {
+    const key = wafeqLookupsKey(tenantId);
+    if (!fresh) {
+      const cached = await this.redis.client.get(key).catch(() => null);
+      if (cached) return JSON.parse(cached) as Awaited<ReturnType<MappingService['loadWafeqLookups']>>;
+      const live = this.loading.get(tenantId);
+      if (live) return live as ReturnType<MappingService['loadWafeqLookups']>;
+    }
+    const p = this.loadWafeqLookups(tenantId).finally(() => this.loading.delete(tenantId));
+    this.loading.set(tenantId, p);
+    const result = await p;
+    await this.redis.client.set(key, JSON.stringify(result), 'EX', LOOKUP_CACHE_SECONDS).catch(() => undefined);
+    return result;
+  }
+
+  private async loadWafeqLookups(tenantId: string) {
     const w = await this.connections.wafeq(tenantId);
     const [revenue, payment, taxRates, costCenters, branches, expense, asset, purchaseTaxRates] = await Promise.all([
       w.listAccounts({ classification: 'REVENUE' }),

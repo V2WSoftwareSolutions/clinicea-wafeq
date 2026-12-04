@@ -965,7 +965,7 @@ function InventoryCard({ tenant, editable, onSaved }: { tenant: Tenant; editable
     <Card title={t('invTitle')}>
       <div className="stack">
         {act.error && <Alert tone="bad">{act.error}</Alert>}
-        <span className="muted small">{t('invIntro')}</span>
+        <div className="muted small">{t('invIntro')}</div>
         <Toggle disabled={!editable || !s?.syncPurchases} checked={f.syncInventory} onChange={(v) => setF({ ...f, syncInventory: v })} label={<b>{t('invToggle')}</b>} />
         {!s?.syncPurchases && <span className="muted small">{t('invNeedsPurchases')}</span>}
         <div className="grid grid-3">
@@ -1024,7 +1024,13 @@ function InventoryCard({ tenant, editable, onSaved }: { tenant: Tenant; editable
                       <td dir="ltr">{d.day}</td>
                       <td className="num">{fmtMoney(cost(d, ['CONSUMED', 'SALES_RETURN']), tenant.currency)}</td>
                       <td className="num">{fmtMoney(cost(d, ['LOSS', 'GAIN', 'STOCK_COUNT']), tenant.currency)}</td>
-                      <td>{d.journals.length ? d.journals.map((j) => (j.wafeqId ? `#${j.seq}` : `#${j.seq} …`)).join(', ') : t('invNotPosted')}</td>
+                      <td>
+                        {d.journals.length
+                          ? d.journals.map((j) => (j.wafeqId ? `#${j.seq}` : `#${j.seq} …`)).join(', ')
+                          : cost(d, ['CONSUMED', 'SALES_RETURN', 'LOSS', 'GAIN', 'STOCK_COUNT']) === 0
+                            ? t('invNothing')
+                            : t('invNotPosted')}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

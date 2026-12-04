@@ -5,6 +5,10 @@ import { env } from '../common/env';
 import { SyncError } from '../common/errors';
 import { PrismaService } from '../common/prisma.service';
 import { RateLimiterService } from '../common/rate-limiter.service';
+import { RedisService } from '../common/redis.service';
+
+/** Redis key of the cached Wafeq dropdown lists (MappingService); cleared when the connection changes. */
+export const wafeqLookupsKey = (tenantId: string) => `lookups:wafeq:${tenantId}`;
 import { Prisma } from '../generated/prisma/client';
 import { CliniceaClient, cliniceaTaxKey } from './clinicea.client';
 import type { CliniceaBill, CliniceaClinic, CliniceaTax } from './clinicea.types';
@@ -18,6 +22,7 @@ export class ConnectionsService {
     private readonly crypto: CryptoService,
     private readonly limiter: RateLimiterService,
     private readonly audit: AuditService,
+    private readonly redis?: RedisService,
   ) {}
 
   async clinicea(tenantId: string): Promise<CliniceaClient> {
@@ -211,6 +216,8 @@ export class ConnectionsService {
   }
 
   async testWafeq(tenantId: string) {
+    // New key, other organisation or a re-test: the cached account lists may belong to something else.
+    await this.redis?.client.del(wafeqLookupsKey(tenantId)).catch(() => undefined);
     try {
       const client = await this.wafeq(tenantId);
       const orgs = await client.listOrganizations().catch(() => []);

@@ -2,6 +2,7 @@ import { ArgumentsHost, Catch, HttpException, HttpStatus, Logger } from '@nestjs
 import { BaseExceptionFilter } from '@nestjs/core';
 import { randomUUID } from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { SyncError } from './errors';
 import { logContext, withLogContext } from './logger';
 
 const accessLog = new Logger('HTTP');
@@ -50,9 +51,35 @@ export class AllExceptionsFilter extends BaseExceptionFilter {
     const res = host.switchToHttp().getResponse<Response>();
     const req = host.switchToHttp().getRequest<Request>();
     const requestId = (logContext().requestId as string) ?? res.getHeader('X-Request-Id');
+    // A Clinicea/Wafeq problem reached from a screen (lookups, connection tests, manual actions) is
+    // not a bug: answer with what happened in words the user can act on, not an anonymous 500.
+    if (exception instanceof SyncError) {
+      const v = vendorError(exception);
+      this.log.warn({ msg: `${req.method} ${maskPath(req.originalUrl)}: ${exception.code} ${exception.message}`, errorClass: exception.errorClass, errorCode: exception.code });
+      if (v.retryAfterSec) res.setHeader?.('Retry-After', String(v.retryAfterSec));
+      res.status(v.status).json({ statusCode: v.status, code: exception.code, message: v.message, requestId });
+      return;
+    }
     this.log.error({ msg: `Unhandled error on ${req.method} ${maskPath(req.originalUrl)}`, err: exception instanceof Error ? exception : new Error(String(exception)) });
     const status = exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
     res.status(status).json({ statusCode: status, message: 'Something went wrong. Quote this request ID to support.', requestId });
+  }
+}
+
+/** HTTP answer for a Clinicea/Wafeq error raised while serving a screen. */
+export function vendorError(e: SyncError): { status: number; message: string; retryAfterSec?: number } {
+  switch (e.errorClass) {
+    case 'RATE_LIMITED': {
+      const sec = Math.max(1, Math.ceil((e.retryAfterMs ?? 60_000) / 1000));
+      return { status: 429, message: `${e.message}. Try again in about ${sec} seconds.`, retryAfterSec: sec };
+    }
+    case 'AUTH':
+      return { status: 400, message: `${e.message}. Check the API key under Connections.` };
+    case 'TRANSIENT':
+    case 'DEPENDENCY':
+      return { status: 502, message: `${e.message}. The service may be down; try again shortly.` };
+    default: // CONFIGURATION, VALIDATION, BUSINESS: the message says what to fix
+      return { status: 400, message: e.message };
   }
 }
 

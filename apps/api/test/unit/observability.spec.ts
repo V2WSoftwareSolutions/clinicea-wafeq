@@ -3,7 +3,7 @@ process.env.JWT_SECRET = 'x'.repeat(40);
 process.env.DATABASE_URL = 'mysql://u:p@localhost:3306/db';
 
 import { HttpException } from '@nestjs/common';
-import { asSyncError } from '../../src/common/errors';
+import { asSyncError, SyncError } from '../../src/common/errors';
 import { AppLogger, withLogContext } from '../../src/common/logger';
 import { AllExceptionsFilter, maskPath } from '../../src/common/request-context';
 
@@ -61,6 +61,24 @@ describe('unhandled errors', () => {
     expect(res.statusCode).toBe(500);
     expect(res.body.requestId).toBe('rid-42');
     expect(JSON.stringify(res.body)).not.toMatch(/ECONNREFUSED|hunter2|at /);
+  });
+
+  it('answers a Clinicea/Wafeq problem with what happened, not an anonymous 500', () => {
+    const f = new AllExceptionsFilter();
+    const { res, h } = host();
+    res.setHeader = (k: string, v: string) => (res.headers[k] = v);
+    const spy = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    f.catch(new SyncError('RATE_LIMITED', 'WAFEQ_BUDGET', 'Wafeq settings budget used up for now', undefined, 12_300), h);
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['Retry-After']).toBe('13');
+    expect(res.body).toMatchObject({ code: 'WAFEQ_BUDGET', requestId: 'rid-42' });
+    expect(res.body.message).toMatch(/budget used up.*13 seconds/);
+    f.catch(new SyncError('TRANSIENT', 'WAFEQ_503', 'Wafeq is unavailable'), h);
+    expect(res.statusCode).toBe(502);
+    f.catch(new SyncError('CONFIGURATION', 'CLINICEA_NOT_CONNECTED', 'Clinicea is not connected for this tenant'), h);
+    expect(res.statusCode).toBe(400);
+    expect(res.body.message).toBe('Clinicea is not connected for this tenant');
+    spy.mockRestore();
   });
 
   it('leaves ordinary HTTP errors (4xx) to Nest', () => {

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Put, Req } from '@nestjs/common';
+import { Body, Controller, Get, Param, Put, Query, Req } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsNumber, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
 import { AuditService } from '../audit/audit.service';
@@ -72,8 +72,8 @@ export class MappingController {
   /** Live dropdown values from Wafeq (no hardcoded IDs). */
   @Get('lookups/wafeq')
   @RequirePermission('view')
-  wafeq(@Param('tenantId') tenantId: string) {
-    return this.mappings.wafeqLookups(tenantId);
+  wafeq(@Param('tenantId') tenantId: string, @Query('fresh') fresh?: string) {
+    return this.mappings.wafeqLookups(tenantId, fresh === '1');
   }
 
   @Get('lookups/clinicea')
