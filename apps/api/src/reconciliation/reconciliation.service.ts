@@ -3,7 +3,7 @@ import { Actor, AuditService } from '../audit/audit.service';
 import { fmt, fromFils, inclusiveTaxFils, toFils } from '../common/money';
 import { PrismaService } from '../common/prisma.service';
 import { ConnectionsService } from '../integrations/connections.service';
-import { asPercent } from '../mapping/mapping.controller';
+import { asPercent } from '../mapping/mapping.rules';
 
 interface Totals {
   bills: number;

@@ -17,6 +17,7 @@ class CreateTenantDto {
   @IsOptional() @IsEmail() contactEmail?: string;
   @IsOptional() @IsString() timezone?: string;
   @IsOptional() @IsIn(['AED', 'SAR', 'USD']) currency?: string;
+  @IsOptional() @Matches(/^[A-Z]{2}$/, { message: 'country must be a two-letter ISO code such as AE or SA' }) country?: string;
 }
 
 class UpdateTenantDto {
@@ -25,6 +26,7 @@ class UpdateTenantDto {
   @IsOptional() @Matches(/^(\d{15})?$/, { message: 'UAE TRN is 15 digits' }) trn?: string;
   @IsOptional() @IsEmail() contactEmail?: string;
   @IsOptional() @IsString() timezone?: string;
+  @IsOptional() @Matches(/^[A-Z]{2}$/, { message: 'country must be a two-letter ISO code such as AE or SA' }) country?: string;
 }
 
 class StatusDto {

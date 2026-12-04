@@ -7,7 +7,8 @@ import { billFinancialHash, classifyPayment, paymentHash } from './classify';
 import { JobsService } from './jobs.service';
 import { voucherHash } from './purchases';
 
-const OVERLAP_MS = 2 * 60_000;
+/** Each new window starts this much before the last one ended (clock skew, late commits in Clinicea). */
+export const OVERLAP_MS = 5 * 60_000;
 /** Pages read per feed per run; a longer catch-up continues on the next run from the saved page. */
 const PAGES_PER_RUN = 20;
 const PAGE_SIZE = CLINICEA_PAGE_SIZE;
@@ -16,6 +17,28 @@ function parseClinicea(d: string | undefined): Date | null {
   if (!d) return null;
   const t = new Date(d + (/[zZ]|[+-]\d\d:?\d\d$/.test(d) ? '' : 'Z'));
   return Number.isNaN(t.getTime()) ? null : t;
+}
+
+/**
+ * Where to read next after a full page of a change feed.
+ *
+ * Paging by number over a fixed "changed since" can skip a record: when a row on an earlier page
+ * is edited during the poll it moves to the end, every later row shifts up one place, and one row
+ * slides from the next page onto a page already read. So when a page comes back oldest-first, the
+ * next read starts from that page's newest change time instead (page 1 again). Clinicea times have
+ * one-second precision, so it starts one second earlier: rows sharing that time are read twice,
+ * never missed (handling a row twice is harmless).
+ *
+ * Page numbers are still used when that would not move forward (a full page of rows with the same
+ * time) or when the page is not in time order (then no time is safe to restart from).
+ */
+export function nextRead(since: Date, page: number, times: (Date | null)[]): { since: Date; page: number } {
+  const ordered = times.length > 0 && times.every((t, i) => t !== null && (i === 0 || t.getTime() >= times[i - 1]!.getTime()));
+  if (ordered) {
+    const from = new Date(times[times.length - 1]!.getTime() - 1000);
+    if (from.getTime() > since.getTime()) return { since: from, page: 1 };
+  }
+  return { since, page: page + 1 };
 }
 
 /**
@@ -125,14 +148,16 @@ export class PollingService {
     let cur = await this.prisma.syncCursor.findUnique({ where: key });
     if (!cur) cur = await this.prisma.syncCursor.create({ data: { tenantId, feed, cursor: start } });
 
-    const since = cur.pendingSince ?? new Date(cur.cursor.getTime() - OVERLAP_MS);
+    let since = cur.pendingSince ?? new Date(cur.cursor.getTime() - OVERLAP_MS);
     let page = cur.pendingSince ? cur.resumePage : 1;
     let maxSeen = cur.pendingMax ?? cur.cursor;
 
-    for (let n = 0; n < PAGES_PER_RUN; n++, page++) {
+    for (let n = 0; n < PAGES_PER_RUN; n++) {
       const rows = await fetchPage(since, page);
+      const times: (Date | null)[] = [];
       for (const row of rows) {
         const m = await handle(row);
+        times.push(m);
         if (m && m > maxSeen) maxSeen = m;
       }
       if (pageSize === null ? rows.length === 0 : rows.length < pageSize) {
@@ -142,7 +167,8 @@ export class PollingService {
         });
         return true;
       }
-      await this.prisma.syncCursor.update({ where: key, data: { pendingSince: since, pendingMax: maxSeen, resumePage: page + 1 } });
+      ({ since, page } = nextRead(since, page, times));
+      await this.prisma.syncCursor.update({ where: key, data: { pendingSince: since, pendingMax: maxSeen, resumePage: page } });
     }
     return false;
   }

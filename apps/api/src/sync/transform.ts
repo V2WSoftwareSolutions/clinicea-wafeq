@@ -19,11 +19,20 @@ export interface BuiltLines {
   taxFils: number;
   branch: string | null;
   costCenter: string | null;
-  /** Wafeq PlaceOfSupplyEnum for the clinic's emirate. */
-  placeOfSupply: string;
+  /** Wafeq PlaceOfSupplyEnum for the clinic's emirate; undefined outside the UAE. */
+  placeOfSupply: string | undefined;
 }
 
 export const PLACES_OF_SUPPLY = ['ABU_DHABI', 'AJMAN', 'DUBAI', 'FUJAIRAH', 'RAS_AL_KHAIMAH', 'SHARJAH', 'UMM_AL_QUWAIN', 'OUTSIDE_UAE'];
+
+/**
+ * Place of supply for a clinic. It is a UAE VAT concept: a UAE clinic without one set defaults to
+ * Dubai (the previous behaviour); clinics in other countries send none.
+ */
+export function placeOfSupplyFor(country: string, clinicValue: string | null | undefined): string | undefined {
+  if (clinicValue) return clinicValue;
+  return country === 'AE' ? 'DUBAI' : undefined;
+}
 
 export function clinicMapping(m: MappingSet, clinicId: string | undefined) {
   const c = m.clinics.find((x) => x.cliniceaClinicId === clinicId);
@@ -75,7 +84,7 @@ export function taxRate(m: MappingSet, item: CliniceaBillItem): string | null {
  * exactly to the fil, the line becomes quantity 1 with "x N" in the description, so the Wafeq total
  * equals the Clinicea total exactly.
  */
-export function buildLines(bill: CliniceaBill, m: MappingSet): BuiltLines {
+export function buildLines(bill: CliniceaBill, m: MappingSet, country = 'AE'): BuiltLines {
   const clinic = clinicMapping(m, bill.OrganisationID);
   const items = bill.BillItems ?? [];
   if (!items.length) throw new SyncError('VALIDATION', 'NO_ITEMS', `Bill ${bill.InvoiceNo} has no items.`);
@@ -111,7 +120,7 @@ export function buildLines(bill: CliniceaBill, m: MappingSet): BuiltLines {
       { itemsTotal: fmt(totalFils), billTotal: fmt(billTotalFils) },
     );
   }
-  return { lines, totalFils, taxFils, branch: clinic.wafeqBranchId, costCenter: clinic.wafeqCostCenterId, placeOfSupply: clinic.placeOfSupply || 'DUBAI' };
+  return { lines, totalFils, taxFils, branch: clinic.wafeqBranchId, costCenter: clinic.wafeqCostCenterId, placeOfSupply: placeOfSupplyFor(country, clinic.placeOfSupply) };
 }
 
 /** Compares what Wafeq calculated with what Clinicea billed. */

@@ -146,6 +146,8 @@ export const tenantDetail: Messages = {
     setSyncSaved: 'Sync settings saved.',
     setTimezone: 'Clinic timezone',
     setTimezoneHint: 'Must match the timezone set in Clinicea. Clinicea sends times in UTC, so this decides which day a bill, payment or expense falls on.',
+    setCountry: 'Country',
+    setCountryHint: 'Where the clinics are. Used as the country of new Wafeq contacts; outside the UAE, invoices carry no emirate (place of supply).',
     setTimezoneMoved: 'Timezone changed. {count} document(s) already in Wafeq now fall on a different day in Clinicea. Change their dates in Wafeq by hand; reconciliation flags those days until you do:',
     setSyncSave: 'Save sync settings',
 
@@ -341,6 +343,8 @@ export const tenantDetail: Messages = {
     setSyncSaved: 'تم حفظ إعدادات المزامنة.',
     setTimezone: 'المنطقة الزمنية للعيادة',
     setTimezoneHint: 'يجب أن تطابق المنطقة الزمنية المضبوطة في Clinicea. يرسل Clinicea الأوقات بتوقيت UTC، لذا تحدد هذه القيمة اليوم الذي تقع فيه الفاتورة أو الدفعة أو المصروف.',
+    setCountry: 'الدولة',
+    setCountryHint: 'مكان العيادات. تُستخدم كدولة لجهات الاتصال الجديدة في Wafeq؛ وخارج الإمارات لا تحمل الفواتير إمارة (مكان التوريد).',
     setTimezoneMoved: 'تم تغيير المنطقة الزمنية. {count} مستند(ات) موجودة في Wafeq أصبحت تقع في يوم مختلف في Clinicea. عدّل تواريخها في Wafeq يدويًا؛ وستُظهر التسوية تلك الأيام كغير مطابقة حتى ذلك الحين:',
     setSyncSave: 'حفظ إعدادات المزامنة',
 

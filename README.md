@@ -150,7 +150,7 @@ Done by hand in the Wafeq trial organisation, on test records only:
 | Tax-inclusive invoice, 315.00 at 5% | 300.00 taxable + 15.00 VAT, the same split the middleware computes |
 | Credit note, 105.00 at 5% | 100.00 + 5.00 VAT |
 | Credit note applied to a **finalized** invoice (amount + date) | Accepted; invoice balance 315.00 → 210.00 |
-| Place of supply | Required on UAE VAT invoices. Now sent from a per-clinic setting (`PlaceOfSupplyEnum`, e.g. `DUBAI`) |
+| Place of supply | Required on UAE VAT invoices. Sent from a per-clinic setting (`PlaceOfSupplyEnum`, e.g. `DUBAI`) when the clinic group's country is `AE`; omitted for other countries |
 | Contact type | Wafeq separates individuals and businesses. Patients are now sent as `party_type: individual` and corporates/insurers as `business`, both with country `AE` |
 
 ## Still to verify with real data before go-live

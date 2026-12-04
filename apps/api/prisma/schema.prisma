@@ -90,6 +90,8 @@ model Tenant {
   status        TenantStatus @default(ACTIVE)
   timezone      String       @default("Asia/Dubai")
   currency      String       @default("AED")
+  /// ISO 3166-1 alpha-2 country of the clinic group (Wafeq contact country; "AE" enables UAE place of supply).
+  country       String       @default("AE")
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @updatedAt
 
@@ -207,7 +209,8 @@ model ClinicMapping {
   wafeqCostCenterId String?
   wafeqBranchId     String?
   /// Wafeq PlaceOfSupplyEnum (emirate), required on UAE VAT invoices: DUBAI, SHARJAH, ABU_DHABI ...
-  placeOfSupply     String  @default("DUBAI")
+  /// Null for clinics outside the UAE.
+  placeOfSupply     String? @default("DUBAI")
   enabled           Boolean @default(true)
   tenant            Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
@@ -299,6 +302,13 @@ model ExternalLink {
   @@unique([tenantId, entityType, cliniceaId])
   @@index([tenantId, entityType, wafeqId])
   @@index([tenantId, docDate])
+  /// Reconciliation and trace look links up by Clinicea ID without the entity type.
+  @@index([tenantId, cliniceaId])
+  /// Open credit notes of a contact (advance refunds).
+  @@index([tenantId, entityType, contactWafeqId])
+  /// The new bill of an exchange, found from the original.
+  @@index([tenantId, relatedCliniceaId])
+  @@index([tenantId, reference])
 }
 
 model WebhookEvent {
@@ -317,6 +327,10 @@ model WebhookEvent {
 
   @@unique([tenantId, dedupeKey])
   @@index([tenantId, receivedAt])
+  /// Trace and job detail: the events received for one record.
+  @@index([tenantId, cliniceaId])
+  /// Retention scrub and the all-tenant 24-hour count.
+  @@index([receivedAt])
 }
 
 model SyncJob {
@@ -345,6 +359,9 @@ model SyncJob {
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
   finishedAt    DateTime?
+  /// Touched every 30 s by the worker while the job is RUNNING. A stale heartbeat means the worker
+  /// died; a slow but live job keeps it fresh and is never picked up a second time.
+  heartbeatAt   DateTime?
   tenant        Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   attemptsLog   SyncAttempt[]
 
@@ -352,6 +369,14 @@ model SyncJob {
   @@index([tenantId, status])
   @@index([status, nextRunAt])
   @@index([createdAt])
+  /// Releasing jobs that wait on a bill.
+  @@index([tenantId, status, dependsOn])
+  /// Sweeper: stuck RUNNING jobs, old dependency waits. Retention: finished jobs.
+  @@index([status, heartbeatAt])
+  @@index([status, updatedAt])
+  @@index([status, finishedAt])
+  /// Reconciliation detail and trace: jobs of one record.
+  @@index([tenantId, cliniceaId])
 }
 
 model SyncAttempt {
@@ -407,6 +432,15 @@ model SourceSnapshot {
 
   @@unique([tenantId, kind, cliniceaId])
   @@index([tenantId, docDate])
+  /// Reconciliation reads a day's records by docDate OR reversalDate.
+  @@index([tenantId, reversalDate])
+  /// Write-off originals found by invoice number; trace by reference.
+  @@index([tenantId, kind, reference])
+  @@index([tenantId, reference])
+  /// Trace by Clinicea ID without the kind.
+  @@index([tenantId, cliniceaId])
+  /// Mapping lookups: the most recent bills and payments.
+  @@index([tenantId, kind, updatedAt])
 }
 
 model ReconciliationDay {

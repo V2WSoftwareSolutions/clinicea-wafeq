@@ -8,7 +8,7 @@ process.env.DATABASE_URL = 'mysql://u:p@localhost:3306/db';
  */
 import { CLINICEA_PAGE_SIZE, cliniceaTaxKey } from '../../src/integrations/clinicea.client';
 import type { CliniceaBill } from '../../src/integrations/clinicea.types';
-import { asPercent } from '../../src/mapping/mapping.controller';
+import { asPercent } from '../../src/mapping/mapping.rules';
 import { classifyBill, isTimezone, snapshotDates } from '../../src/sync/classify';
 import { buildLines, MappingSet } from '../../src/sync/transform';
 

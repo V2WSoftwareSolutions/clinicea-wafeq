@@ -13,6 +13,8 @@ export interface SyncContext {
   tenantId: string;
   timezone: string;
   currency: string;
+  /** ISO 3166-1 alpha-2, e.g. "AE". Decides the Wafeq contact country and whether UAE place of supply applies. */
+  country: string;
   settings: {
     syncStartDate: Date | null;
     finalizeInvoices: boolean;

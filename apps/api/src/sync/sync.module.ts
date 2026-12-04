@@ -7,12 +7,18 @@ import { PollingService } from './polling.service';
 import { QueueService } from './queue.service';
 import { PurchaseEngine } from './purchase-engine.service';
 import { SyncEngine } from './sync-engine.service';
+import { ContactSync } from './engine/contacts';
+import { CreditNotes } from './engine/credit-notes';
+import { InvoiceSync } from './engine/invoices';
+import { LinkStore } from './engine/links';
+import { PaymentSync } from './engine/payments';
+import { ReversalSync } from './engine/reversals';
 import { WafeqMonitorService } from './wafeq-monitor.service';
 import { WorkerService } from './worker.service';
 
 @Module({
   imports: [IntegrationsModule, ReconciliationModule],
-  providers: [RetentionService, QueueService, SyncEngine, PurchaseEngine, JobsService, PollingService, WafeqMonitorService, WorkerService],
+  providers: [RetentionService, QueueService, LinkStore, ContactSync, CreditNotes, InvoiceSync, ReversalSync, PaymentSync, SyncEngine, PurchaseEngine, JobsService, PollingService, WafeqMonitorService, WorkerService],
   exports: [RetentionService, JobsService, PollingService, WafeqMonitorService, QueueService, WorkerService],
 })
 export class SyncModule {}

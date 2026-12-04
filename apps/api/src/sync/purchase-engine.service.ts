@@ -359,7 +359,7 @@ export class PurchaseEngine {
       const externalId = purchaseExt.vendor(vendor.id);
       let contact = await ctx.wafeq.findContact(externalId);
       if (!contact) {
-        contact = await ctx.wafeq.createContact({ name: vendor.name, external_id: externalId, is_supplier: true, party_type: 'business', country: 'AE' }, this.key(ctx, 'create-vendor', vendor.id));
+        contact = await ctx.wafeq.createContact({ name: vendor.name, external_id: externalId, is_supplier: true, party_type: 'business', country: ctx.country }, this.key(ctx, 'create-vendor', vendor.id));
         step(ctx, 'wafeq.createContact(supplier)', { id: contact.id });
       }
       await this.saveLink(ctx, 'CONTACT', key, contact.id, externalId, { reference: contact.name, status: 'ACTIVE' });

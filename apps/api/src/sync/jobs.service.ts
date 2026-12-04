@@ -8,7 +8,7 @@ import { PrismaService, SyncJob } from '../common/prisma.service';
 import { RedisService } from '../common/redis.service';
 import { redact } from '../common/redact';
 import { ConnectionsService } from '../integrations/connections.service';
-import { QueueService } from './queue.service';
+import { backlogPriority, QueueService } from './queue.service';
 import { SyncContext } from './sync-context';
 import { PurchaseEngine } from './purchase-engine.service';
 import { SyncEngine } from './sync-engine.service';
@@ -17,6 +17,10 @@ type Entity = 'BILL' | 'PAYMENT' | 'DELETED_BILL' | 'VOUCHER';
 type Trigger = 'WEBHOOK' | 'POLL' | 'MANUAL' | 'DEPENDENCY';
 
 const MAX_DEPENDENCY_WAITS = 3;
+/** A RUNNING job's worker refreshes heartbeatAt this often. */
+export const HEARTBEAT_MS = 30_000;
+/** No heartbeat for this long (4 missed beats) means the worker died and the job can run again. */
+export const STALE_HEARTBEAT_MS = 2 * 60_000;
 
 @Injectable()
 export class JobsService {
@@ -80,9 +84,35 @@ export class JobsService {
       return this.defer(job.id, job.tenantId, job.attempts, 15 * 60_000, 'CONNECTION_ERROR', 'A connection needs attention (test it on the tenant page)');
     }
 
-    const claimed = await this.prisma.syncJob.updateMany({ where: { id: job.id, status: 'PENDING' }, data: { status: 'RUNNING', attempts: { increment: 1 } } });
+    const claimed = await this.prisma.syncJob.updateMany({ where: { id: job.id, status: 'PENDING' }, data: { status: 'RUNNING', attempts: { increment: 1 }, heartbeatAt: new Date() } });
     if (claimed.count === 0) return;
 
+    const heartbeat = this.startHeartbeat(job.id);
+    try {
+      await this.runClaimed(job);
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
+  /**
+   * Keeps heartbeatAt fresh while the job runs, so the sweeper can tell a slow job (still beating)
+   * from one whose worker died (silent), and never hands a live job to a second worker.
+   */
+  private startHeartbeat(jobId: string): NodeJS.Timeout {
+    const timer = setInterval(() => {
+      this.prisma.syncJob
+        .updateMany({ where: { id: jobId, status: 'RUNNING' }, data: { heartbeatAt: new Date() } })
+        .then((r) => {
+          if (r.count === 0) this.log.warn({ msg: 'Heartbeat found the job no longer RUNNING (recovered by the sweeper?)', jobId });
+        })
+        .catch((e) => this.log.warn({ msg: `Heartbeat failed: ${(e as Error).message}`, jobId }));
+    }, HEARTBEAT_MS);
+    timer.unref();
+    return timer;
+  }
+
+  private async runClaimed(job: NonNullable<Awaited<ReturnType<JobsService['loadJob']>>>): Promise<void> {
     const started = Date.now();
     const ctx: Pick<SyncContext, 'steps' | 'warnings'> & Partial<SyncContext> = { steps: [], warnings: [] };
     try {
@@ -103,6 +133,7 @@ export class JobsService {
           status: outcome.status,
           activeLock: null,
           finishedAt: new Date(),
+          heartbeatAt: null,
           reference: outcome.reference ?? job.reference,
           wafeqRef: outcome.wafeqRef,
           result: { summary: outcome.summary },
@@ -197,7 +228,7 @@ export class JobsService {
   private async finish(jobId: string, status: 'FAILED' | 'DEAD', data: Record<string, unknown>) {
     // Needs a person: logged at error level so log-based alerts can fire on it.
     this.log.error({ msg: `Job ${status}: ${String(data.errorCode ?? '')} ${String(data.lastError ?? '')}`.trim(), status, errorClass: data.errorClass, errorCode: data.errorCode });
-    await this.prisma.syncJob.update({ where: { id: jobId }, data: { ...data, status, activeLock: null, finishedAt: new Date() } });
+    await this.prisma.syncJob.update({ where: { id: jobId }, data: { ...data, status, activeLock: null, finishedAt: new Date(), heartbeatAt: null } });
   }
 
   private async defer(jobId: string, tenantId: string, _attempt: number, delayMs: number, code: string, message: string) {
@@ -209,12 +240,23 @@ export class JobsService {
   /**
    * Puts a wake-up on the queue. If Redis is unreachable the job row is still PENDING in MySQL,
    * and the sweeper re-queues it when Redis is back, so callers (e.g. the webhook receiver) don't fail.
+   *
+   * Fairness: the entry's priority grows with the tenant's backlog, so a clinic catching up on
+   * thousands of records doesn't hold up another clinic's next bill.
    */
-  private async wake(jobId: string, tenantId: string, at: Date, tag = '') {
+  private async wake(jobId: string, tenantId: string, at: Date, tag = '', priority?: number) {
     try {
-      await this.queue.enqueue(jobId, tenantId, at, tag);
+      await this.queue.enqueue(jobId, tenantId, at, tag, priority ?? (await this.tenantPriority(tenantId)));
     } catch (e) {
       this.log.warn(`Queue unavailable, job ${jobId} left for the sweeper: ${(e as Error).message}`);
+    }
+  }
+
+  private async tenantPriority(tenantId: string): Promise<number> {
+    try {
+      return backlogPriority(await this.prisma.syncJob.count({ where: { tenantId, status: 'PENDING' } }));
+    } catch {
+      return backlogPriority(0);
     }
   }
 
@@ -266,6 +308,7 @@ export class JobsService {
       tenantId,
       timezone: tenant.timezone,
       currency: tenant.currency,
+      country: tenant.country,
       settings: {
         syncStartDate: tenant.settings?.syncStartDate ?? null,
         finalizeInvoices: tenant.settings?.finalizeInvoices ?? true,
@@ -326,7 +369,10 @@ export class JobsService {
   async sweep() {
     // Safe to run every minute: an entry that is still queued has the same ID and is ignored.
     const stale = await this.prisma.syncJob.findMany({ where: { status: 'PENDING', nextRunAt: { lt: new Date(Date.now() - 2 * 60_000) } }, take: 500, orderBy: { nextRunAt: 'asc' } });
-    for (const j of stale) await this.wake(j.id, j.tenantId, j.nextRunAt);
+    const backlog = stale.length
+      ? new Map((await this.prisma.syncJob.groupBy({ by: ['tenantId'], where: { status: 'PENDING', tenantId: { in: [...new Set(stale.map((j) => j.tenantId))] } }, _count: true })).map((g) => [g.tenantId, g._count]))
+      : new Map<string, number>();
+    for (const j of stale) await this.wake(j.id, j.tenantId, j.nextRunAt, '', backlogPriority(backlog.get(j.tenantId) ?? 0));
     if (stale.length) this.log.warn({ msg: `Sweeper re-queued ${stale.length} overdue jobs (queue lost them or Redis was down)`, count: stale.length });
     const waiting = await this.prisma.syncJob.findMany({ where: { status: 'WAITING_DEPENDENCY', updatedAt: { lt: new Date(Date.now() - 15 * 60_000) } }, take: 200 });
     for (const w of waiting) {
@@ -334,14 +380,26 @@ export class JobsService {
       await this.prisma.syncJob.update({ where: { id: w.id }, data: { status: 'PENDING', nextRunAt: at } });
       await this.wake(w.id, w.tenantId, at);
     }
-    // RUNNING for over 10 minutes means a worker died mid-job; the job is safe to run again.
-    const stuck = await this.prisma.syncJob.findMany({ where: { status: 'RUNNING', updatedAt: { lt: new Date(Date.now() - 10 * 60_000) } }, take: 100 });
+    // RUNNING with a silent heartbeat means its worker died mid-job; the job is safe to run again.
+    // A slow job that is still working keeps beating and is left alone.
+    const staleBeat = new Date(Date.now() - STALE_HEARTBEAT_MS);
+    const stuck = await this.prisma.syncJob.findMany({
+      where: { status: 'RUNNING', OR: [{ heartbeatAt: { lt: staleBeat } }, { heartbeatAt: null, updatedAt: { lt: new Date(Date.now() - 10 * 60_000) } }] },
+      take: 100,
+    });
+    let recovered = 0;
     for (const s of stuck) {
       const at = new Date();
-      await this.prisma.syncJob.update({ where: { id: s.id }, data: { status: 'PENDING', nextRunAt: at, lastError: 'Worker stopped during the job; re-queued' } });
+      // Only if the heartbeat is still the one we saw: a beat that lands in between wins.
+      const r = await this.prisma.syncJob.updateMany({
+        where: { id: s.id, status: 'RUNNING', heartbeatAt: s.heartbeatAt },
+        data: { status: 'PENDING', nextRunAt: at, heartbeatAt: null, lastError: 'Worker stopped during the job (no heartbeat); re-queued' },
+      });
+      if (r.count === 0) continue;
+      recovered++;
       await this.wake(s.id, s.tenantId, at);
     }
-    if (stuck.length) this.log.warn({ msg: `Recovered ${stuck.length} jobs left RUNNING by a stopped worker`, count: stuck.length });
-    return { requeued: stale.length, released: waiting.length, recovered: stuck.length };
+    if (recovered) this.log.warn({ msg: `Recovered ${recovered} jobs whose worker stopped (no heartbeat)`, count: recovered });
+    return { requeued: stale.length, released: waiting.length, recovered };
   }
 }

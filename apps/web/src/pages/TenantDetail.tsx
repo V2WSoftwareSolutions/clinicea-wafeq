@@ -19,6 +19,7 @@ interface Tenant {
   status: string;
   timezone: string;
   currency: string;
+  country: string;
   settings: Settings | null;
   connections: Conn;
 }
@@ -96,7 +97,7 @@ export function TenantDetailPage() {
         ]}
       />
       {tab === 'setup' && <Setup tenant={tenant} ready={ready} editable={editable} onChange={refresh} />}
-      {tab === 'mappings' && <Mappings tenantId={tenant.id} editable={editable} syncPurchases={!!tenant.settings?.syncPurchases} onSaved={refresh} />}
+      {tab === 'mappings' && <Mappings tenantId={tenant.id} editable={editable} syncPurchases={!!tenant.settings?.syncPurchases} uae={(tenant.country ?? 'AE') === 'AE'} onSaved={refresh} />}
       {tab === 'settings' && <SettingsTab tenant={tenant} ready={ready} editable={editable} superAdmin={!!me?.isSuperAdmin} onSaved={refresh} />}
       {tab === 'users' && <Users tenantId={tenant.id} editable={editable} />}
       {tab === 'tools' && <Tools tenantId={tenant.id} />}
@@ -319,7 +320,7 @@ function Setup({ tenant, ready, editable, onChange }: { tenant: Tenant; ready: R
 // ---------------------------------------------------------------- mappings
 
 interface Mappings {
-  clinics: { cliniceaClinicId: string; clinicName: string; wafeqCostCenterId: string | null; wafeqBranchId: string | null; placeOfSupply: string; enabled: boolean }[];
+  clinics: { cliniceaClinicId: string; clinicName: string; wafeqCostCenterId: string | null; wafeqBranchId: string | null; placeOfSupply: string | null; enabled: boolean }[];
   taxes: { cliniceaTaxId: string; cliniceaName: string; ratePercent: number; wafeqTaxRateId: string }[];
   income: { itemType: string; itemCategory: string; wafeqAccountId: string }[];
   paymentModes: { paymentMode: string; wafeqAccountId: string }[];
@@ -353,7 +354,8 @@ interface CLook {
   purchaseTaxes?: { key: string; name: string; rate: number }[];
 }
 
-function Mappings({ tenantId, editable, syncPurchases, onSaved }: { tenantId: string; editable: boolean; syncPurchases: boolean; onSaved: () => void }) {
+/** `uae`: place of supply (emirate) is a UAE VAT field, shown and sent only for UAE clinics. */
+function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantId: string; editable: boolean; syncPurchases: boolean; uae: boolean; onSaved: () => void }) {
   const t = useT(NS);
   const { data: saved, reload } = useApi<Mappings>(`/api/tenants/${tenantId}/mappings`);
   const w = useApi<WLook>(`/api/tenants/${tenantId}/lookups/wafeq`);
@@ -368,7 +370,7 @@ function Mappings({ tenantId, editable, syncPurchases, onSaved }: { tenantId: st
     const savedPurchaseTax = saved.purchaseTaxes ?? [];
     // Merge: every Clinicea clinic and tax appears, with what was saved for it.
     setM({
-      clinics: c.data.clinics.map((x) => saved.clinics.find((s) => s.cliniceaClinicId === x.id) ?? { cliniceaClinicId: x.id, clinicName: x.name, wafeqCostCenterId: null, wafeqBranchId: null, placeOfSupply: 'DUBAI', enabled: true }),
+      clinics: c.data.clinics.map((x) => saved.clinics.find((s) => s.cliniceaClinicId === x.id) ?? { cliniceaClinicId: x.id, clinicName: x.name, wafeqCostCenterId: null, wafeqBranchId: null, placeOfSupply: uae ? 'DUBAI' : null, enabled: true }),
       taxes: [
         ...c.data.taxes.map((x) => saved.taxes.find((s) => s.cliniceaTaxId === x.id) ?? { cliniceaTaxId: x.id, cliniceaName: x.name, ratePercent: x.rate, wafeqTaxRateId: '' }),
         ...saved.taxes.filter((s) => !c.data!.taxes.some((x) => x.id === s.cliniceaTaxId)),
@@ -408,7 +410,7 @@ function Mappings({ tenantId, editable, syncPurchases, onSaved }: { tenantId: st
       await api(`/api/tenants/${tenantId}/mappings`, {
         method: 'PUT',
         body: {
-          clinics: m.clinics.map((x) => ({ cliniceaClinicId: x.cliniceaClinicId, clinicName: x.clinicName, wafeqCostCenterId: x.wafeqCostCenterId || null, wafeqBranchId: x.wafeqBranchId || null, placeOfSupply: x.placeOfSupply || 'DUBAI', enabled: x.enabled })),
+          clinics: m.clinics.map((x) => ({ cliniceaClinicId: x.cliniceaClinicId, clinicName: x.clinicName, wafeqCostCenterId: x.wafeqCostCenterId || null, wafeqBranchId: x.wafeqBranchId || null, placeOfSupply: uae ? x.placeOfSupply || 'DUBAI' : undefined, enabled: x.enabled })),
           taxes: m.taxes.filter((x) => x.wafeqTaxRateId).map((x) => ({ cliniceaTaxId: x.cliniceaTaxId, cliniceaName: x.cliniceaName, ratePercent: Number(x.ratePercent), wafeqTaxRateId: x.wafeqTaxRateId })),
           income: m.income.filter((x) => x.wafeqAccountId).map((x) => ({ itemType: x.itemType || '*', itemCategory: x.itemCategory || '*', wafeqAccountId: x.wafeqAccountId })),
           paymentModes: m.paymentModes.filter((x) => x.wafeqAccountId).map((x) => ({ paymentMode: x.paymentMode, wafeqAccountId: x.wafeqAccountId })),
@@ -444,7 +446,7 @@ function Mappings({ tenantId, editable, syncPurchases, onSaved }: { tenantId: st
               <th>{t('mapClinicColClinic')}</th>
               <th>{t('mapClinicColCostCentre')}</th>
               <th>{t('mapClinicColBranch')}</th>
-              <th>{t('mapClinicColPlace')}</th>
+              {uae && <th>{t('mapClinicColPlace')}</th>}
               <th>{t('mapClinicColSync')}</th>
             </tr>
           </thead>
@@ -458,9 +460,11 @@ function Mappings({ tenantId, editable, syncPurchases, onSaved }: { tenantId: st
                 <td>
                   <Select disabled={!editable} value={x.wafeqBranchId ?? ''} placeholder={t('none')} aria-label={t('mapClinicColBranch')} options={opts(L.branches)} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, wafeqBranchId: e.target.value } : y)) })} />
                 </td>
-                <td>
-                  <Select disabled={!editable} value={x.placeOfSupply || 'DUBAI'} aria-label={t('mapClinicColPlace')} options={emirates} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, placeOfSupply: e.target.value } : y)) })} />
-                </td>
+                {uae && (
+                  <td>
+                    <Select disabled={!editable} value={x.placeOfSupply || 'DUBAI'} aria-label={t('mapClinicColPlace')} options={emirates} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, placeOfSupply: e.target.value } : y)) })} />
+                  </td>
+                )}
                 <td>
                   <Toggle disabled={!editable} checked={x.enabled} label="" onChange={(v) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, enabled: v } : y)) })} />
                 </td>
@@ -667,12 +671,17 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
   const [d, setD] = useState({ name: tenant.name, legalName: tenant.legalName ?? '', trn: tenant.trn ?? '', contactEmail: tenant.contactEmail ?? '' });
   const [ok, setOk] = useState<string | null>(null);
   const [tz, setTz] = useState(tenant.timezone);
+  const [country, setCountry] = useState(tenant.country ?? 'AE');
+  const countries = useMemo(() => countryOptions(tenant.country ?? 'AE'), [tenant.country]);
   const [moved, setMoved] = useState<{ document: string; type: string; wafeqDate: string; cliniceaDate: string }[]>([]);
   const zones = useMemo(() => timezoneOptions(tenant.timezone), [tenant.timezone]);
   const act = useAction();
   const saveSync = async () => {
-    if (tz !== tenant.timezone) {
-      const r = await api<{ redated?: { wafeqDatedDifferently: typeof moved } }>(`/api/tenants/${tenant.id}`, { method: 'PATCH', body: { timezone: tz } });
+    const changes: { timezone?: string; country?: string } = {};
+    if (tz !== tenant.timezone) changes.timezone = tz;
+    if (country !== (tenant.country ?? 'AE')) changes.country = country;
+    if (Object.keys(changes).length) {
+      const r = await api<{ redated?: { wafeqDatedDifferently: typeof moved } }>(`/api/tenants/${tenant.id}`, { method: 'PATCH', body: changes });
       setMoved(r.redated?.wafeqDatedDifferently ?? []);
     }
     await api(`/api/tenants/${tenant.id}/settings`, { method: 'PUT', body: { ...f, writeOffAccountId: f.writeOffAccountId || null } });
@@ -722,9 +731,12 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
             <Toggle disabled={!editable} checked={f.syncPurchases} onChange={(v) => setF({ ...f, syncPurchases: v })} label={t('setPurchases')} />
             <span className="field-hint">{t('setPurchasesHint')}</span>
           </div>
-          <div className="grid grid-2">
+          <div className="grid grid-3">
             <Field label={t('setTimezone')} hint={t('setTimezoneHint')}>
               <Select disabled={!editable} dir="ltr" value={tz} onChange={(e) => setTz(e.target.value)} options={zones} />
+            </Field>
+            <Field label={t('setCountry')} hint={t('setCountryHint')}>
+              <Select disabled={!editable} value={country} onChange={(e) => setCountry(e.target.value)} options={countries} />
             </Field>
             <Field label={t('setWriteOff')} hint={t('setWriteOffHint')}>
               <Select
@@ -914,6 +926,19 @@ function Tools({ tenantId }: { tenantId: string }) {
       {out && <Alert tone="good">{out} <Link to={`/monitor?tenantId=${tenantId}`}>{t('toolsSeeMonitor')}</Link></Alert>}
     </div>
   );
+}
+
+/** Countries offered for a clinic group (GCC and nearby first), labelled by name, e.g. "United Arab Emirates (AE)". */
+const COUNTRY_CODES = ['AE', 'SA', 'BH', 'KW', 'OM', 'QA', 'EG', 'JO', 'LB', 'IQ', 'IN', 'PK', 'GB', 'US'];
+function countryOptions(current: string) {
+  const codes = COUNTRY_CODES.includes(current) ? COUNTRY_CODES : [current, ...COUNTRY_CODES];
+  let names: Intl.DisplayNames | null = null;
+  try {
+    names = new Intl.DisplayNames([document.documentElement.lang || 'en'], { type: 'region' });
+  } catch {
+    /* older browsers: show the code only */
+  }
+  return codes.map((c) => ({ value: c, label: names ? `${names.of(c) ?? c} (${c})` : c }));
 }
 
 /** Every IANA timezone with its current UTC offset, e.g. "Asia/Kolkata (GMT+05:30)". */
