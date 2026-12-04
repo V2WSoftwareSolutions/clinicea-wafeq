@@ -29,6 +29,12 @@ describe('stock movement classification', () => {
     expect(k('StockTake')).toBe('STOCK_COUNT');
     expect(k('AddStock')).toBe('GAIN');
   });
+  it('uses the party types seen on live Clinicea rows (2026-12-04)', () => {
+    // A receive and a return to the supplier, exactly as the live stock feed sent them.
+    expect(classifyStockMovement({ StockDirection: 'ReceivedVendor', TransactionType: 'Voucher', SuppliedBy: 'Vendor', SuppliedTo: 'Clinic' })).toBe('PURCHASE');
+    expect(classifyStockMovement({ StockDirection: 'Returned', TransactionType: 'Voucher', VoucherType: 'Rejection', SuppliedBy: 'Clinic', SuppliedTo: 'Vendor' } as never)).toBe('SUPPLIER_RETURN');
+    expect(classifyStockMovement({ StockDirection: 'Sent', SuppliedBy: 'Clinic', SuppliedTo: 'Clinic' })).toBe('TRANSFER');
+  });
   it('never guesses: unrecognised or empty directions are UNKNOWN', () => {
     expect(k('Zorblat')).toBe('UNKNOWN');
     expect(classifyStockMovement({})).toBe('UNKNOWN');

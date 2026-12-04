@@ -39,7 +39,15 @@ function text(t: Pick<CliniceaStockTransaction, 'StockDirection' | 'TransactionT
   return [t.StockDirection, t.TransactionType, t.VoucherType, t.Reason].filter(Boolean).join(' ').toLowerCase().replace(/[\s_-]+/g, '');
 }
 
-export function classifyStockMovement(t: Pick<CliniceaStockTransaction, 'StockDirection' | 'TransactionType' | 'SuppliedToID'> & { VoucherType?: string; Reason?: string }): MovementKind {
+export function classifyStockMovement(t: Pick<CliniceaStockTransaction, 'StockDirection' | 'TransactionType' | 'SuppliedBy' | 'SuppliedTo' | 'SuppliedToID'> & { VoucherType?: string; Reason?: string }): MovementKind {
+  // The party types are the clearest signal (live data, 2026-12-04): a receive is SuppliedBy
+  // "Vendor" -> "Clinic" (StockDirection "ReceivedVendor"); a return is "Clinic" -> "Vendor"
+  // (StockDirection "Returned", VoucherType "Rejection"); clinic to clinic is a transfer.
+  const by = (t.SuppliedBy ?? '').toLowerCase();
+  const to = (t.SuppliedTo ?? '').toLowerCase();
+  if (by === 'vendor') return 'PURCHASE';
+  if (to === 'vendor') return 'SUPPLIER_RETURN';
+  if (by === 'clinic' && to === 'clinic') return 'TRANSFER';
   const s = text(t);
   if (!s) return 'UNKNOWN';
   // Supplier side: already booked by the supplier bill / debit note.

@@ -176,7 +176,10 @@ export interface CliniceaStockTransaction {
   Reason?: string;
   VoucherDate?: string;
   ClinicID?: string;
+  /** Party types, e.g. "Vendor", "Clinic" (live data, 2026-12-04). */
+  SuppliedBy?: string;
   SuppliedByID?: string;
+  SuppliedTo?: string;
   SuppliedToID?: string;
   InventoryID?: string;
   InventoryName?: string;
