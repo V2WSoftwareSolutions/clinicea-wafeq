@@ -133,7 +133,9 @@ export class PurchaseEngine {
       if (!vendor) throw new SyncError('VALIDATION', 'NO_VENDOR', `${ref} has no vendor.`);
       const contact = await this.ensureVendor(ctx, vendor);
       const clinic = this.clinic(ctx, voucherClinic(v, kind));
-      const account = expenseAccount(ctx.purchases, v.AccountHead);
+      // With inventory valuation on, stock received goes onto the inventory account; it becomes a
+      // cost only when used or sold (inventory journals).
+      const account = kind === 'STOCK_BILL' && ctx.settings.inventoryAccountId ? ctx.settings.inventoryAccountId : expenseAccount(ctx.purchases, v.AccountHead);
       const tax = purchaseTax(ctx.purchases, v, kind);
       const txs = kind === 'STOCK_BILL' ? await this.stockLines(ctx, v, 'received') : [];
       const supplierRef = txs.find((t) => t.ReferenceNo)?.ReferenceNo;
@@ -231,7 +233,7 @@ export class PurchaseEngine {
     const built = buildPurchaseLines({
       totalFils,
       txs,
-      account: expenseAccount(ctx.purchases, v.AccountHead),
+      account: ctx.settings.inventoryAccountId ?? expenseAccount(ctx.purchases, v.AccountHead),
       costCenter: clinic.costCenter,
       tax: purchaseTax(ctx.purchases, v, 'SUPPLIER_RETURN'),
       fallbackDescription: `Stock returned (Clinicea return ${v.LinkTypeNo ?? ''})`.trim(),

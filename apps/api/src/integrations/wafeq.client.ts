@@ -109,7 +109,7 @@ interface Page<T> {
   results: T[];
 }
 
-type Bucket = 'contacts' | 'invoices' | 'credit-notes' | 'payments' | 'settings' | 'expenses' | 'bills' | 'debit-notes';
+type Bucket = 'contacts' | 'invoices' | 'credit-notes' | 'payments' | 'settings' | 'expenses' | 'bills' | 'debit-notes' | 'manual-journals';
 
 /** POST /expenses/ (wafeq.readme.io expenses_create): one account and amount, no line items. */
 export interface WafeqExpenseInput {
@@ -175,6 +175,30 @@ export interface WafeqDebitNote extends WafeqDebitNoteInput {
   id: string;
   amount: number;
   tax_amount: number;
+}
+
+/**
+ * POST /manual-journals/ (manual_journals_create). Line amounts are signed (see JOURNAL_DEBIT_SIGN
+ * in sync/inventory.ts); amount_to_bcy equals amount for base-currency lines.
+ */
+export interface WafeqManualJournalLine {
+  account: string;
+  amount: number;
+  amount_to_bcy: number;
+  currency: string;
+  description: string;
+  cost_center?: string;
+  branch?: string;
+}
+export interface WafeqManualJournalInput {
+  date: string;
+  reference?: string;
+  notes?: string;
+  external_id: string;
+  line_items: WafeqManualJournalLine[];
+}
+export interface WafeqManualJournal extends WafeqManualJournalInput {
+  id: string;
 }
 
 /**
@@ -333,6 +357,15 @@ export class WafeqClient {
   }
   async deleteDebitNote(id: string, idempotencyKey: string) {
     await this.req<null>('debit-notes', 'DELETE', `/debit-notes/${id}/`, { idempotencyKey, allow404: true });
+  }
+
+  // ---- manual journals (inventory valuation) ----
+  async findManualJournal(externalId: string) {
+    const r = await this.req<Page<WafeqManualJournal>>('manual-journals', 'GET', '/manual-journals/', { query: { external_id: externalId } });
+    return r.data.results.find((j) => j.external_id === externalId) ?? null;
+  }
+  createManualJournal(body: WafeqManualJournalInput, idempotencyKey: string) {
+    return this.req<WafeqManualJournal>('manual-journals', 'POST', '/manual-journals/', { body, idempotencyKey }).then((r) => r.data);
   }
 
   listDebitNotes(query: Record<string, string | number | undefined>) {

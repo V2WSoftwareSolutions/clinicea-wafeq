@@ -145,7 +145,7 @@ describe('change-feed paging', () => {
         update: async ({ data }: { data: Record<string, unknown> }) => (cursor = { ...cursor, ...data }),
       },
     };
-    const svc = new PollingService(prisma as never, {} as never, {} as never);
+    const svc = new PollingService(prisma as never, {} as never, {} as never, {} as never);
     const seen = new Set<string>();
     let fetches = 0;
     const done = await (svc as unknown as { feed: Function }).feed(

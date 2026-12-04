@@ -23,6 +23,8 @@ export interface SyncContext {
     syncPurchases: boolean;
     /** Bad-debt account for write-offs; null = credit the income account. */
     writeOffAccountId: string | null;
+    /** Set when inventory valuation is on: stock bills and supplier returns are booked to it. */
+    inventoryAccountId: string | null;
   };
   mappings: MappingSet;
   /** Purchase side (expense vouchers, supplier bills, debit notes). */

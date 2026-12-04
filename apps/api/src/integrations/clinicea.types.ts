@@ -172,6 +172,8 @@ export interface CliniceaStockTransaction {
   ReferenceNo?: string;
   TransactionType?: string;
   StockDirection?: string;
+  VoucherType?: string;
+  Reason?: string;
   VoucherDate?: string;
   ClinicID?: string;
   SuppliedByID?: string;
@@ -181,6 +183,9 @@ export interface CliniceaStockTransaction {
   BatchNo?: string;
   Quantity?: number;
   BuyingPrice?: number;
+  OrganisationID?: string;
+  OrganisationName?: string;
+  DataStatus?: number;
   IsDeleted?: boolean;
   ModifiedDatetime?: string;
 }

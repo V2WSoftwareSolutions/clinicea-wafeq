@@ -8,6 +8,7 @@ import { PrismaService } from '../common/prisma.service';
 import { ConnectionsService } from '../integrations/connections.service';
 import { JobsService } from '../sync/jobs.service';
 import { PollingService } from '../sync/polling.service';
+import { InventoryService } from '../sync/inventory.service';
 import { isTimezone, snapshotDates } from '../sync/classify';
 
 class CreateTenantDto {
@@ -40,6 +41,10 @@ class SettingsDto {
   @IsOptional() @IsBoolean() reissueOnEdit?: boolean;
   @IsOptional() @IsBoolean() syncPurchases?: boolean;
   @IsOptional() @IsString() writeOffAccountId?: string | null;
+  @IsOptional() @IsBoolean() syncInventory?: boolean;
+  @IsOptional() @IsString() inventoryAccountId?: string | null;
+  @IsOptional() @IsString() cogsAccountId?: string | null;
+  @IsOptional() @IsString() stockAdjustmentAccountId?: string | null;
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(1) totalsTolerance?: number;
   @IsOptional() @Type(() => Number) @IsInt() @Min(15) @Max(1440) pollIntervalMinutes?: number;
 }
@@ -68,6 +73,7 @@ export class TenantsController {
     private readonly connections: ConnectionsService,
     private readonly polling: PollingService,
     private readonly jobs: JobsService,
+    private readonly inventory: InventoryService,
   ) {}
 
   @Get()
@@ -147,7 +153,24 @@ export class TenantsController {
       const r = await readiness(this.prisma, tenantId);
       if (!r.ready) throw new BadRequestException({ message: 'Finish setup before switching sync on', missing: r.items.filter((i) => !i.ok).map((i) => i.label) });
     }
-    const data = { ...dto, syncStartDate: dto.syncStartDate ? new Date(dto.syncStartDate + 'T00:00:00Z') : undefined };
+    const current = await this.prisma.tenantSettings.findUnique({ where: { tenantId } });
+    const merged = { ...current, ...dto };
+    if (merged.syncInventory) {
+      // Stock must reach the inventory account through the supplier bills before it can be used up.
+      const missing = [
+        !merged.syncPurchases && 'Sync expenses and supplier bills must be on',
+        !merged.inventoryAccountId && 'Inventory account',
+        !merged.cogsAccountId && 'Cost of goods sold account',
+      ].filter(Boolean);
+      if (missing.length) throw new BadRequestException({ message: 'Finish the inventory setup before switching it on', missing });
+    }
+    const data = {
+      ...dto,
+      inventoryAccountId: dto.inventoryAccountId === '' ? null : dto.inventoryAccountId,
+      cogsAccountId: dto.cogsAccountId === '' ? null : dto.cogsAccountId,
+      stockAdjustmentAccountId: dto.stockAdjustmentAccountId === '' ? null : dto.stockAdjustmentAccountId,
+      syncStartDate: dto.syncStartDate ? new Date(dto.syncStartDate + 'T00:00:00Z') : undefined,
+    };
     const s = await this.prisma.tenantSettings.upsert({ where: { tenantId }, create: { tenantId, ...data }, update: data });
     await this.audit.record('tenant.settings_changed', { tenantId, actor: actorOf(req), details: dto });
     return s;
@@ -200,6 +223,22 @@ export class TenantsController {
   @RequirePermission('configure')
   testWafeq(@Param('tenantId') tenantId: string) {
     return this.connections.testWafeq(tenantId);
+  }
+
+  // ---------------- inventory valuation
+  /** Recent days: stock cost by kind, journals posted, and movements that need review. */
+  @Get(':tenantId/inventory')
+  @RequirePermission('view')
+  inventorySummary(@Param('tenantId') tenantId: string) {
+    return this.inventory.summary(tenantId);
+  }
+
+  /** Posts closed days now instead of waiting for the hourly run. */
+  @Post(':tenantId/inventory/post-now')
+  @RequirePermission('operate')
+  async inventoryPostNow(@Param('tenantId') tenantId: string, @Req() req: AuthedRequest) {
+    await this.audit.record('inventory.post_now', { tenantId, actor: actorOf(req) });
+    return this.inventory.postClosedDays(tenantId);
   }
 
   // ---------------- manual poll
@@ -313,6 +352,13 @@ export async function readiness(prisma: PrismaService, tenantId: string) {
       ? [
           { key: 'expenseDefault', label: 'Default expense account set', ok: expenseDefault > 0 },
           { key: 'purchaseTaxDefault', label: 'Default purchase VAT rate set', ok: purchaseTaxDefault > 0 },
+        ]
+      : []),
+    ...(settings?.syncInventory
+      ? [
+          { key: 'inventoryAccount', label: 'Inventory account set', ok: !!settings.inventoryAccountId },
+          { key: 'cogsAccount', label: 'Cost of goods sold account set', ok: !!settings.cogsAccountId },
+          { key: 'inventoryPurchases', label: 'Supplier bills synced (needed for inventory)', ok: settings.syncPurchases },
         ]
       : []),
   ];

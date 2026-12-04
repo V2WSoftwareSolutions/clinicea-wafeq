@@ -83,6 +83,16 @@ export function purchaseAccountOptions(expense: WafeqAccount[], asset: WafeqAcco
   }));
 }
 
+/** Inventory (stock) asset accounts, for the inventory valuation setting. */
+export function inventoryAccountOptions(asset: WafeqAccount[]) {
+  return asset.filter((a) => a.is_posting !== false && a.account_type === 'INVENTORY').map(accountOption);
+}
+
+/** Posting expense accounts, for cost of goods sold and stock adjustments. */
+export function costAccountOptions(expense: WafeqAccount[]) {
+  return expense.filter((a) => a.is_posting !== false).map(accountOption);
+}
+
 /** The live Wafeq API returns rates as fractions ("0.05" = 5%); shown and compared as percent. */
 export function taxRateOption(t: { id: string; name: string; rate: unknown }) {
   const pct = asPercent(t.rate);

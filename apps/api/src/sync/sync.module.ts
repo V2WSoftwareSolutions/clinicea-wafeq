@@ -15,10 +15,11 @@ import { PaymentSync } from './engine/payments';
 import { ReversalSync } from './engine/reversals';
 import { WafeqMonitorService } from './wafeq-monitor.service';
 import { WorkerService } from './worker.service';
+import { InventoryService } from './inventory.service';
 
 @Module({
   imports: [IntegrationsModule, ReconciliationModule],
-  providers: [RetentionService, QueueService, LinkStore, ContactSync, CreditNotes, InvoiceSync, ReversalSync, PaymentSync, SyncEngine, PurchaseEngine, JobsService, PollingService, WafeqMonitorService, WorkerService],
-  exports: [RetentionService, JobsService, PollingService, WafeqMonitorService, QueueService, WorkerService],
+  providers: [RetentionService, QueueService, LinkStore, ContactSync, CreditNotes, InvoiceSync, ReversalSync, PaymentSync, SyncEngine, InventoryService, PurchaseEngine, JobsService, PollingService, WafeqMonitorService, WorkerService],
+  exports: [InventoryService, RetentionService, JobsService, PollingService, WafeqMonitorService, QueueService, WorkerService],
 })
 export class SyncModule {}

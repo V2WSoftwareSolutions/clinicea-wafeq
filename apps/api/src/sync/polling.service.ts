@@ -1,9 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../common/prisma.service';
-import type { CliniceaBill, CliniceaPayment, CliniceaVoucher } from '../integrations/clinicea.types';
+import type { CliniceaBill, CliniceaPayment, CliniceaStockTransaction, CliniceaVoucher } from '../integrations/clinicea.types';
 import { CLINICEA_PAGE_SIZE } from '../integrations/clinicea.client';
 import { ConnectionsService } from '../integrations/connections.service';
 import { billFinancialHash, classifyPayment, paymentHash } from './classify';
+import { InventoryService } from './inventory.service';
 import { JobsService } from './jobs.service';
 import { voucherHash } from './purchases';
 
@@ -58,6 +59,7 @@ export class PollingService {
     private readonly prisma: PrismaService,
     private readonly connections: ConnectionsService,
     private readonly jobs: JobsService,
+    private readonly inventory: InventoryService,
   ) {}
 
   async dueTenants(): Promise<string[]> {
@@ -80,7 +82,7 @@ export class PollingService {
     const tenant = await this.prisma.tenant.findUniqueOrThrow({ where: { id: tenantId }, include: { settings: true } });
     const start = tenant.settings?.syncStartDate ?? new Date(Date.now() - 86400_000);
     const client = await this.connections.clinicea(tenantId);
-    const result = { bills: 0, deleted: 0, payments: 0, vouchers: 0, queued: 0, complete: true };
+    const result = { bills: 0, deleted: 0, payments: 0, vouchers: 0, stock: 0, queued: 0, complete: true };
 
     const billsDone = await this.feed<CliniceaBill>(tenantId, 'bills', start, (since, page) => client.getBillChanges(since, page), async (b) => {
       result.bills++;
@@ -125,7 +127,16 @@ export class PollingService {
       });
     }
 
-    result.complete = billsDone && deletedDone && paymentsDone && vouchersDone;
+    // Inventory valuation: every stock movement is stored; closed days are journalled by the scheduler.
+    let stockDone = true;
+    if (tenant.settings?.syncInventory) {
+      stockDone = await this.feed<CliniceaStockTransaction>(tenantId, 'stock', start, (since, page) => client.getStockTransactionPage(since, page), async (t) => {
+        result.stock++;
+        return this.inventory.record(tenantId, tenant.timezone, t);
+      });
+    }
+
+    result.complete = billsDone && deletedDone && paymentsDone && vouchersDone && stockDone;
     this.log.log(`Tenant ${tenantId}: polled ${JSON.stringify(result)}`);
     return result;
   }

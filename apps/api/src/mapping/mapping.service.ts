@@ -5,6 +5,8 @@ import { ConnectionsService } from '../integrations/connections.service';
 import {
   accountOption,
   ClinicRowInput,
+  costAccountOptions,
+  inventoryAccountOptions,
   clinicsFromBills,
   cliniceaTaxRate,
   ExpenseAccountRowInput,
@@ -107,6 +109,8 @@ export class MappingService {
       incomeAccounts: revenue.map(accountOption),
       paymentAccounts: payment.map(accountOption),
       expenseAccounts: purchaseAccountOptions(expense, asset),
+      inventoryAccounts: inventoryAccountOptions(asset),
+      costAccounts: costAccountOptions(expense),
       purchaseTaxRates: purchaseTaxRates.map(taxRateOption),
       taxRates: taxRates.map(taxRateOption),
       costCenters: costCenters.filter((c) => c.is_active !== false).map((c) => ({ id: c.id, label: c.name_en })),

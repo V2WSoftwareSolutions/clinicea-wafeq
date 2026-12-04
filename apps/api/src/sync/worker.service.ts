@@ -11,6 +11,7 @@ import { localDate } from './classify';
 import { PollingService } from './polling.service';
 import { QueueService, SCHEDULER_QUEUE, SYNC_QUEUE } from './queue.service';
 import { WafeqMonitorService } from './wafeq-monitor.service';
+import { InventoryService } from './inventory.service';
 
 /**
  * Starts the BullMQ workers and registers the repeatable schedules:
@@ -18,6 +19,7 @@ import { WafeqMonitorService } from './wafeq-monitor.service';
  *   poll       every 5 min    (each tenant polled at its own interval, default 60 min)
  *   monitor    every 2 hours  (Wafeq read-back drift checks)
  *   reconcile  hourly; each clinic reconciles its previous day once its own clock passes 02:00
+ *   inventory  hourly; each clinic's closed days of stock movements become Wafeq journals
  *   retention  daily 00:15 UTC (data minimisation; the hour doesn't matter to any clinic)
  *
  * Schedules run in UTC: no clinic's timezone is special, whatever country it is in.
@@ -53,6 +55,7 @@ export class WorkerService implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly recon: ReconciliationService,
     private readonly prisma: PrismaService,
     private readonly retention: RetentionService,
+    private readonly inventory: InventoryService,
   ) {}
 
   async onApplicationBootstrap() {
@@ -81,6 +84,7 @@ export class WorkerService implements OnApplicationBootstrap, OnModuleDestroy {
     await q.upsertJobScheduler('poll', { every: 5 * 60_000 }, { name: 'poll' });
     await q.upsertJobScheduler('monitor', { every: 2 * 3600_000 }, { name: 'monitor' });
     await q.upsertJobScheduler('reconcile', { pattern: '30 * * * *', tz: 'UTC' }, { name: 'reconcile' });
+    await q.upsertJobScheduler('inventory', { pattern: '45 * * * *', tz: 'UTC' }, { name: 'inventory' });
     await q.upsertJobScheduler('retention', { pattern: '15 0 * * *', tz: 'UTC' }, { name: 'retention' });
     const w = new Worker(
       SCHEDULER_QUEUE,
@@ -96,6 +100,11 @@ export class WorkerService implements OnApplicationBootstrap, OnModuleDestroy {
             return;
           case 'retention':
             return this.safe('retention', () => this.retention.run());
+          case 'inventory': {
+            const ts = await this.prisma.tenant.findMany({ where: { id: { in: await this.activeTenants() }, settings: { syncInventory: true } }, select: { id: true } });
+            for (const t of ts) await this.safe(`inventory ${t.id}`, () => this.inventory.postClosedDays(t.id));
+            return;
+          }
           case 'reconcile': {
             // "Yesterday" in each clinic's own timezone, once that clinic's day has closed.
             const ts = await this.prisma.tenant.findMany({ where: { id: { in: await this.activeTenants() } }, select: { id: true, timezone: true } });

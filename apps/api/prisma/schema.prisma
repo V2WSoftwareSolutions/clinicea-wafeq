@@ -111,6 +111,8 @@ model Tenant {
   recon         ReconciliationDay[]
   expenseAccounts ExpenseAccountMapping[]
   purchaseTaxes PurchaseTaxMapping[]
+  stockMovements   StockMovement[]
+  inventoryJournals InventoryJournal[]
 }
 
 /// Sync behaviour per tenant (decisions D2, D3, D6 in the analysis document)
@@ -127,6 +129,13 @@ model TenantSettings {
   syncPurchases       Boolean  @default(false)
   /// Wafeq account for bills written off in Clinicea (bad debt). Null = book against the income account.
   writeOffAccountId   String?
+  /// Inventory valuation: stock received/returned is booked to inventoryAccountId, and each closed
+  /// day's stock used, sold or adjusted is journalled out of it (cost of goods sold / adjustments).
+  syncInventory            Boolean @default(false)
+  inventoryAccountId       String?
+  cogsAccountId            String?
+  /// Expired, disposed and stock-count differences. Null = cogsAccountId.
+  stockAdjustmentAccountId String?
   updatedAt           DateTime @updatedAt
 }
 
@@ -490,4 +499,57 @@ model AuditLog {
 
   @@index([tenantId, at])
   @@index([at])
+}
+
+/// One Clinicea stock movement (stockMovement/getTransactions), classified and valued at its buying price.
+/// The source of the daily inventory journals: a change after its day was journalled marks it dirty
+/// and the next run posts the difference.
+model StockMovement {
+  id             String   @id @default(uuid())
+  tenantId       String
+  cliniceaId     String
+  /// Clinic-local day of the movement.
+  day            DateTime @db.Date
+  clinicId       String?
+  /// PURCHASE | SUPPLIER_RETURN | TRANSFER | CONSUMED | SALES_RETURN | LOSS | GAIN | STOCK_COUNT | UNKNOWN (see inventory.ts)
+  kind           String
+  stockDirection String?
+  transactionType String?
+  inventoryId    String?
+  inventoryName  String?
+  batchNo        String?
+  quantity       Decimal  @db.Decimal(18, 4)
+  buyingPrice    Decimal? @db.Decimal(18, 4)
+  /// Cost leaving inventory in fils: positive = stock used/lost, negative = stock back/gained. 0 when not valued.
+  valueFils      BigInt   @default(0)
+  /// A movement that should carry a cost but has no buying price.
+  unpriced       Boolean  @default(false)
+  isDeleted      Boolean  @default(false)
+  hash           String
+  /// Changed since its day was last journalled.
+  dirty          Boolean  @default(true)
+  raw            Json
+  updatedAt      DateTime @updatedAt
+  tenant         Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, cliniceaId])
+  @@index([tenantId, dirty, day])
+  @@index([tenantId, day])
+}
+
+/// A Wafeq manual journal posted for one clinic-local day. seq 1 is the day's journal; later ones
+/// correct it for movements that arrived or changed afterwards. totals = what this journal posted.
+model InventoryJournal {
+  id         String   @id @default(uuid())
+  tenantId   String
+  day        DateTime @db.Date
+  seq        Int
+  wafeqId    String
+  externalId String
+  /// {"COGS|<clinicId>": fils, "ADJUST|<clinicId>": fils} posted by this journal (signed).
+  totals     Json
+  createdAt  DateTime @default(now())
+  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, day, seq])
 }

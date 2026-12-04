@@ -93,6 +93,18 @@ A tenant's repeated failures pause only that tenant.
 
 **Fallback polling** runs hourly per clinic (configurable) and picks up anything a webhook missed. The **Wafeq read-back** runs every 2 hours and flags invoices changed or deleted by hand in Wafeq; it never writes anywhere. **Reconciliation** runs nightly per clinic for the previous day. It compares net sales, payments and VAT between Clinicea and Wafeq, and against the Closing figures if typed in.
 
+**Inventory value** (optional, Settings › Inventory value; needs supplier bills on). Stock received from suppliers is booked to the chosen inventory account, and stock returned to suppliers comes off it. The stock-movement feed is polled with everything else. Every hour, each clinic day that has closed (and is on or after the sync start date) becomes one Wafeq manual journal at buying price:
+
+| Clinicea movement | Wafeq journal |
+| --- | --- |
+| Stock used in treatments or sold on a bill | Dr cost of goods sold, Cr inventory |
+| Returned by a patient | Cr cost of goods sold, Dr inventory |
+| Expired, disposed, lost; stock-count shortfall | Dr stock adjustment (or cost of goods sold), Cr inventory |
+| Stock-count surplus, stock added by hand | Dr inventory, Cr stock adjustment |
+| Received from / returned to a supplier, transfers between clinics | Nothing (the supplier bill or debit note already moved the value) |
+
+So the inventory account always holds the closing stock value. A movement that changes after its day was posted (edited, deleted, re-dated) produces a correcting journal for the difference only (`cl-inv-<day>-<n>`). Movements with no buying price, or of a type that isn't recognised, are kept, left out of the journal and listed on the Settings tab for review. Stock held before the sync start date is not posted: enter the opening stock value once by hand in Wafeq.
+
 ## Roles
 
 | Role | Can |
@@ -162,7 +174,8 @@ These parts were built from the published API schemas. Each sits in one place so
 3. **The API call that applies a credit note** (`PATCH /invoices/{id}/` with `credit_notes[]`). The behaviour is confirmed in the Wafeq app; the exact API call still needs one run with a real API key.
 4. **Where Clinicea keeps a corporate's TRN** (`getAddressBookByID`).
 5. **Insurance / co-pay split bills** are currently invoiced to the bill-to party and flagged `INSURANCE_SPLIT`.
-6. **Clinicea API quota**: about 3,000 calls a month per practitioner licence. Budget about 2 calls per bill, plus polling.
+6. **Inventory movement types and journal sign.** Clinicea doesn't document `StockDirection` / `TransactionType` values; `src/sync/inventory.ts` matches on keywords, and anything else is held as "not recognised" for review. Check the Settings › Inventory value list after the first poll. Wafeq doesn't document whether a positive manual-journal amount is a debit; `JOURNAL_DEBIT_SIGN` assumes it is. Post one day in the sandbox and confirm cost of goods sold went **up** and inventory **down**.
+7. **Clinicea API quota**: about 3,000 calls a month per practitioner licence. Budget about 2 calls per bill, plus polling.
 
 ### First live run (needs a machine that can reach both APIs, with a public HTTPS URL)
 

@@ -316,6 +316,7 @@ export class JobsService {
         toleranceFils: toFils(tenant.settings?.totalsTolerance ?? 0.01),
         syncPurchases: tenant.settings?.syncPurchases ?? false,
         writeOffAccountId: tenant.settings?.writeOffAccountId ?? null,
+        inventoryAccountId: tenant.settings?.syncInventory ? (tenant.settings.inventoryAccountId ?? null) : null,
       },
       purchases: {
         expenseAccounts,

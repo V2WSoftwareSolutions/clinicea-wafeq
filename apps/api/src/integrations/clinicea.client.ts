@@ -161,6 +161,11 @@ export class CliniceaClient {
     return (await this.get<CliniceaVoucher[]>('/api/v3/incomeExpenseVoucher/getChanges', { lastSyncDTime: cliniceaDate(since), pageNo: page, pageSize: CLINICEA_PAGE_SIZE })) ?? [];
   }
 
+  /** One page of stock movements changed since `since` (the inventory valuation feed). */
+  async getStockTransactionPage(since: Date, page: number): Promise<CliniceaStockTransaction[]> {
+    return (await this.get<CliniceaStockTransaction[]>('/api/v3/stockMovement/getTransactions', { lastSyncDTime: cliniceaDate(since), pageNo: page, pageSize: CLINICEA_PAGE_SIZE })) ?? [];
+  }
+
   /** Stock movements changed since `since`; up to `maxPages` pages. Used for the item lines of stock vouchers. */
   async getStockTransactions(since: Date, maxPages = 5): Promise<CliniceaStockTransaction[]> {
     const out: CliniceaStockTransaction[] = [];

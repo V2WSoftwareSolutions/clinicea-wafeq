@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { Alert, Badge, Button, Card, Empty, Field, Input, PageHeader, Select, Tabs, Toggle } from '../components/ui';
 import { useT, type TFn } from '../i18n';
-import { api, fmtDate, timeAgo } from '../lib/api';
+import { api, fmtDate, fmtMoney, timeAgo } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useAction, useApi } from '../lib/hooks';
 
@@ -32,6 +32,10 @@ interface Settings {
   pollIntervalMinutes: number;
   syncPurchases?: boolean;
   writeOffAccountId?: string | null;
+  syncInventory?: boolean;
+  inventoryAccountId?: string | null;
+  cogsAccountId?: string | null;
+  stockAdjustmentAccountId?: string | null;
 }
 interface Readiness {
   ready: boolean;
@@ -757,6 +761,7 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
           )}
         </div>
       </Card>
+      <InventoryCard tenant={tenant} editable={editable} onSaved={() => done(t('invSaved'))} />
       <Card title={t('detailsTitle')}>
         <div className="stack">
           <div className="grid grid-2">
@@ -925,6 +930,110 @@ function Tools({ tenantId }: { tenantId: string }) {
       {act.error && <Alert tone="bad">{act.error}</Alert>}
       {out && <Alert tone="good">{out} <Link to={`/monitor?tenantId=${tenantId}`}>{t('toolsSeeMonitor')}</Link></Alert>}
     </div>
+  );
+}
+
+interface InventorySummary {
+  days: { day: string; kinds: Record<string, { count: number; valueFils: number }>; journals: { seq: number; wafeqId: string; totals: unknown }[] }[];
+  attention: { day: string; kind: string; stockDirection: string | null; transactionType: string | null; inventoryName: string | null; batchNo: string | null; quantity: number; buyingPrice: number | null; unpriced: boolean }[];
+}
+
+/**
+ * Inventory valuation: stock received goes onto an inventory account, and each closed day's stock
+ * used, sold or written off is journalled out of it at buying price, so profit and loss carries the
+ * cost of what was used and the inventory account holds the closing stock value.
+ */
+function InventoryCard({ tenant, editable, onSaved }: { tenant: Tenant; editable: boolean; onSaved: () => void }) {
+  const t = useT(NS);
+  const s = tenant.settings;
+  const [f, setF] = useState({
+    syncInventory: s?.syncInventory ?? false,
+    inventoryAccountId: s?.inventoryAccountId ?? '',
+    cogsAccountId: s?.cogsAccountId ?? '',
+    stockAdjustmentAccountId: s?.stockAdjustmentAccountId ?? '',
+  });
+  const accounts = useApi<{ inventoryAccounts?: { id: string; label: string }[]; costAccounts?: { id: string; label: string }[] }>(`/api/tenants/${tenant.id}/lookups/wafeq`);
+  const summary = useApi<InventorySummary>(s?.syncInventory ? `/api/tenants/${tenant.id}/inventory` : null);
+  const act = useAction();
+  const opts = (xs?: { id: string; label: string }[]) => (xs ?? []).map((a) => ({ value: a.id, label: a.label }));
+  const cost = (d: InventorySummary['days'][number], kinds: string[]) => kinds.reduce((sum, k) => sum + (d.kinds[k]?.valueFils ?? 0), 0) / 100;
+  const save = async () => {
+    await api(`/api/tenants/${tenant.id}/settings`, { method: 'PUT', body: { ...f, stockAdjustmentAccountId: f.stockAdjustmentAccountId || null } });
+    onSaved();
+  };
+  return (
+    <Card title={t('invTitle')}>
+      <div className="stack">
+        {act.error && <Alert tone="bad">{act.error}</Alert>}
+        <span className="muted small">{t('invIntro')}</span>
+        <Toggle disabled={!editable || !s?.syncPurchases} checked={f.syncInventory} onChange={(v) => setF({ ...f, syncInventory: v })} label={<b>{t('invToggle')}</b>} />
+        {!s?.syncPurchases && <span className="muted small">{t('invNeedsPurchases')}</span>}
+        <div className="grid grid-3">
+          <Field label={t('invAccount')} hint={t('invAccountHint')}>
+            <Select disabled={!editable} value={f.inventoryAccountId} placeholder={t('choose')} onChange={(e) => setF({ ...f, inventoryAccountId: e.target.value })} options={opts(accounts.data?.inventoryAccounts)} />
+          </Field>
+          <Field label={t('invCogs')} hint={t('invCogsHint')}>
+            <Select disabled={!editable} value={f.cogsAccountId} placeholder={t('choose')} onChange={(e) => setF({ ...f, cogsAccountId: e.target.value })} options={opts(accounts.data?.costAccounts)} />
+          </Field>
+          <Field label={t('invAdjust')} hint={t('invAdjustHint')}>
+            <Select disabled={!editable} value={f.stockAdjustmentAccountId} placeholder={t('invAdjustNone')} onChange={(e) => setF({ ...f, stockAdjustmentAccountId: e.target.value })} options={opts(accounts.data?.costAccounts)} />
+          </Field>
+        </div>
+        {f.syncInventory && <Alert tone="info">{t('invOpeningNote')}</Alert>}
+        {editable && (
+          <div className="row gap wrap">
+            <Button variant="primary" disabled={act.busy} onClick={() => act.run(save)}>
+              {t('invSave')}
+            </Button>
+            {s?.syncInventory && (
+              <Button disabled={act.busy} onClick={() => act.run(async () => (await api(`/api/tenants/${tenant.id}/inventory/post-now`, { method: 'POST' }), summary.reload()))}>
+                {t('invPostNow')}
+              </Button>
+            )}
+          </div>
+        )}
+        {s?.syncInventory && summary.data && (
+          <>
+            {summary.data.attention.length > 0 && (
+              <Alert tone="warn">
+                {t('invAttention', { count: String(summary.data.attention.length) })}
+                <ul>
+                  {summary.data.attention.slice(0, 10).map((a, i) => (
+                    <li key={i} dir="ltr">
+                      {a.day} · {a.inventoryName ?? '?'} {a.batchNo ? `(${a.batchNo})` : ''} · qty {a.quantity} · {a.unpriced ? t('invNoPrice') : `${a.stockDirection ?? ''} ${a.transactionType ?? ''}`.trim()}
+                    </li>
+                  ))}
+                </ul>
+              </Alert>
+            )}
+            {summary.data.days.length === 0 ? (
+              <span className="muted small">{t('invNoDays')}</span>
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>{t('invColDay')}</th>
+                    <th className="num">{t('invColUsed')}</th>
+                    <th className="num">{t('invColAdjusted')}</th>
+                    <th>{t('invColJournal')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {summary.data.days.map((d) => (
+                    <tr key={d.day}>
+                      <td dir="ltr">{d.day}</td>
+                      <td className="num">{fmtMoney(cost(d, ['CONSUMED', 'SALES_RETURN']), tenant.currency)}</td>
+                      <td className="num">{fmtMoney(cost(d, ['LOSS', 'GAIN', 'STOCK_COUNT']), tenant.currency)}</td>
+                      <td>{d.journals.length ? d.journals.map((j) => (j.wafeqId ? `#${j.seq}` : `#${j.seq} …`)).join(', ') : t('invNotPosted')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </>
+        )}
+      </div>
+    </Card>
   );
 }
 
