@@ -141,3 +141,11 @@ describe('exchange, as Clinicea recorded it on 2026-12-04', () => {
     expect(() => netBillItems([{ ...gloves, Quantity: -1, TotalAmount: -31.5 }, { ItemID: 's', ItemName: 'X', Quantity: 1, SellingPrice: 10, TotalAmount: 10 }])).toThrow(/positive and negative/);
   });
 });
+
+describe('reconciliation VAT of an exchange bill (live, 2026-12-04)', () => {
+  it('sums VAT with signs: the -1/+1 returned item adds nothing', () => {
+    const { billTaxTotal } = require('../../src/sync/engine/links');
+    expect(billTaxTotal({ BillItems: [{ TaxAmount: -1.5 }, { TaxAmount: 1.5 }, { TaxAmount: 175 }] })).toBe(175);
+    expect(billTaxTotal({ BillItems: [{ TaxAmount: -1.5 }, { TaxAmount: -175 }] })).toBe(176.5); // a return bill
+  });
+});

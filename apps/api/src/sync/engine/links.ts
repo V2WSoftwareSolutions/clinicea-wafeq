@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { CryptoService } from '../../common/crypto.service';
-import { fromFils } from '../../common/money';
+import { fromFils, toFils } from '../../common/money';
 import { PrismaService } from '../../common/prisma.service';
 import type { CliniceaBill, CliniceaPayment } from '../../integrations/clinicea.types';
 import { billFinancialHash, BillKind, classifyPayment, paymentHash, snapshotDates } from '../classify';
@@ -16,6 +16,16 @@ export const ext = {
 };
 
 export type LinkEntity = 'CONTACT' | 'INVOICE' | 'CREDIT_NOTE' | 'PAYMENT';
+
+/**
+ * A bill's VAT for reconciliation: lines summed with their signs, then made positive. An exchange's
+ * new bill carries the returned item as -1 and +1 lines (live data, 2026-12-04); summing their
+ * sizes counted its VAT twice and reconciliation reported a VAT difference that wasn't real.
+ */
+export function billTaxTotal(bill: Pick<CliniceaBill, 'BillItems'>): number {
+  const fils = (bill.BillItems ?? []).reduce((s, i) => s + toFils(i.TaxAmount ?? 0), 0);
+  return fromFils(Math.abs(fils));
+}
 
 /**
  * Persistence shared by the sales-side sync: the Clinicea -> Wafeq links (what was posted where),
@@ -100,7 +110,7 @@ export class LinkStore {
       ...snapshotDates('BILL', kind, bill as object as Record<string, unknown>, ctx.timezone),
       docType: kind,
       total: Math.abs(Number(bill.BillTotal ?? 0)),
-      tax: (bill.BillItems ?? []).reduce((s, i) => s + Math.abs(Number(i.TaxAmount ?? 0)), 0),
+      tax: billTaxTotal(bill),
       isDeleted: kind === 'DELETED',
       hash: billFinancialHash(bill),
       reference: bill.InvoiceNo ?? null,

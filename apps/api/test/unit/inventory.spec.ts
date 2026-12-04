@@ -35,6 +35,19 @@ describe('stock movement classification', () => {
     expect(classifyStockMovement({ StockDirection: 'Returned', TransactionType: 'Voucher', VoucherType: 'Rejection', SuppliedBy: 'Clinic', SuppliedTo: 'Vendor' } as never)).toBe('SUPPLIER_RETURN');
     expect(classifyStockMovement({ StockDirection: 'Sent', SuppliedBy: 'Clinic', SuppliedTo: 'Clinic' })).toBe('TRANSFER');
   });
+  it('reads the sign on bill and adjustment movements (live rows, 2026-12-04)', () => {
+    // Every bill movement says "NewBill-Stock Reduced", even the +1 of an exchange: the sign decides.
+    const bill = (Quantity: number) => classifyStockMovement({ StockDirection: 'AppNone', TransactionType: 'Bill', Reason: 'NewBill-Stock Reduced', Quantity } as never);
+    expect(bill(-1)).toBe('CONSUMED');
+    expect(bill(1)).toBe('SALES_RETURN');
+    // A manual reduction (reason Expired) arrives as Adjustment / "Stock Out".
+    expect(classifyStockMovement({ StockDirection: 'AppNone', TransactionType: 'Adjustment', Reason: 'Stock Out', Quantity: -1 } as never)).toBe('LOSS');
+    expect(classifyStockMovement({ StockDirection: 'AppNone', TransactionType: 'Adjustment', Reason: 'Stock In', Quantity: 2 } as never)).toBe('GAIN');
+    // The day of the live test: sold 1, returned it by exchange, new bill -1/+1, then 1 expired.
+    const day = [-1, 1, -1, 1].map((q) => ({ kind: bill(q), clinicId: 'c1', valueFils: movementValue(bill(q), q, 20).fils, isDeleted: false }));
+    day.push({ kind: 'LOSS', clinicId: 'c1', valueFils: movementValue('LOSS', -1, 20).fils, isDeleted: false });
+    expect(dayTotals(day)).toEqual({ 'COGS|c1': 0, 'ADJUST|c1': 2000 }); // sold and returned nets to 0; 1 expired = 20 written off
+  });
   it('never guesses: unrecognised or empty directions are UNKNOWN', () => {
     expect(k('Zorblat')).toBe('UNKNOWN');
     expect(classifyStockMovement({})).toBe('UNKNOWN');

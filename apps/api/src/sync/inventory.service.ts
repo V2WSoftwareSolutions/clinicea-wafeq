@@ -2,10 +2,11 @@ import { Injectable, Logger } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
 import { CryptoService } from '../common/crypto.service';
 import { PrismaService } from '../common/prisma.service';
+import { RedisService } from '../common/redis.service';
 import type { CliniceaStockTransaction } from '../integrations/clinicea.types';
 import { ConnectionsService } from '../integrations/connections.service';
 import { localDate } from './classify';
-import { classifyStockMovement, dayTotals, inventoryExt, journalLines, movementHash, movementValue, Totals, totalsDelta } from './inventory';
+import { classifyStockMovement, dayTotals, INVENTORY_RULES_VERSION, inventoryExt, journalLines, movementHash, movementValue, Totals, totalsDelta } from './inventory';
 
 /** Closed days posted per tenant per run; a longer backlog continues on the next run. */
 const DAYS_PER_RUN = 31;
@@ -34,7 +35,35 @@ export class InventoryService {
     private readonly connections: ConnectionsService,
     private readonly crypto: CryptoService,
     private readonly audit: AuditService,
+    private readonly redis?: RedisService,
   ) {}
+
+  /**
+   * Re-evaluates stored movements with the current rules. Runs once per rules version per tenant
+   * (INVENTORY_RULES_VERSION), so a classification fix also corrects movements already read: any
+   * whose kind or value changes is marked dirty and its day gets a correcting journal.
+   */
+  async reclassify(tenantId: string, days = 120): Promise<number> {
+    const key = `inv:rules:${tenantId}`;
+    if (this.redis && (await this.redis.client.get(key).catch(() => null)) === String(INVENTORY_RULES_VERSION)) return 0;
+    const rows = await this.prisma.stockMovement.findMany({
+      where: { tenantId, day: { gte: new Date(Date.now() - days * 86_400_000) } },
+      select: { id: true, kind: true, valueFils: true, unpriced: true, raw: true },
+    });
+    let changed = 0;
+    for (const r of rows) {
+      const t = r.raw as unknown as CliniceaStockTransaction;
+      if (!t?.ID) continue; // re-dating markers carry no movement
+      const kind = classifyStockMovement(t);
+      const v = movementValue(kind, Number(t.Quantity ?? 0), t.BuyingPrice);
+      if (kind === r.kind && BigInt(v.fils) === r.valueFils && v.unpriced === r.unpriced) continue;
+      await this.prisma.stockMovement.update({ where: { id: r.id }, data: { kind, valueFils: BigInt(v.fils), unpriced: v.unpriced, dirty: true } });
+      changed++;
+    }
+    if (changed) this.log.log({ msg: `Tenant ${tenantId}: re-evaluated ${changed} stock movement(s) with inventory rules v${INVENTORY_RULES_VERSION}`, tenantId, changed });
+    await this.redis?.client.set(key, String(INVENTORY_RULES_VERSION)).catch(() => undefined);
+    return changed;
+  }
 
   /** Stores one movement from the feed; returns its change time for the poll bookmark. */
   async record(tenantId: string, timezone: string, t: CliniceaStockTransaction): Promise<Date | null> {
@@ -86,6 +115,7 @@ export class InventoryService {
     const tenant = await this.prisma.tenant.findUniqueOrThrow({ where: { id: tenantId }, include: { settings: true } });
     const s = tenant.settings;
     if (!s?.syncInventory) return { posted: 0, days: 0 };
+    await this.reclassify(tenantId);
     const today = localDate(now.toISOString(), tenant.timezone)!;
     const from = s.syncStartDate ? dayString(s.syncStartDate) : '0000-01-01';
     const dirty = await this.prisma.stockMovement.findMany({

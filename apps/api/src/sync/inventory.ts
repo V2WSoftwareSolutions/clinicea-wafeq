@@ -39,7 +39,7 @@ function text(t: Pick<CliniceaStockTransaction, 'StockDirection' | 'TransactionT
   return [t.StockDirection, t.TransactionType, t.VoucherType, t.Reason].filter(Boolean).join(' ').toLowerCase().replace(/[\s_-]+/g, '');
 }
 
-export function classifyStockMovement(t: Pick<CliniceaStockTransaction, 'StockDirection' | 'TransactionType' | 'SuppliedBy' | 'SuppliedTo' | 'SuppliedToID'> & { VoucherType?: string; Reason?: string }): MovementKind {
+export function classifyStockMovement(t: Pick<CliniceaStockTransaction, 'StockDirection' | 'TransactionType' | 'SuppliedBy' | 'SuppliedTo' | 'SuppliedToID'> & { VoucherType?: string; Reason?: string; Quantity?: number }): MovementKind {
   // The party types are the clearest signal (live data, 2026-12-04): a receive is SuppliedBy
   // "Vendor" -> "Clinic" (StockDirection "ReceivedVendor"); a return is "Clinic" -> "Vendor"
   // (StockDirection "Returned", VoucherType "Rejection"); clinic to clinic is a transfer.
@@ -48,6 +48,16 @@ export function classifyStockMovement(t: Pick<CliniceaStockTransaction, 'StockDi
   if (by === 'vendor') return 'PURCHASE';
   if (to === 'vendor') return 'SUPPLIER_RETURN';
   if (by === 'clinic' && to === 'clinic') return 'TRANSFER';
+  // Clinicea signs the quantity: negative = stock out, positive = stock back (live data, 2026-12-04).
+  // Bill movements all say "NewBill-Stock Reduced" (StockDirection "AppNone", TransactionType "Bill"),
+  // even the +1 of an exchange; a manual reduction (any reason: Expired, Disposed...) is
+  // TransactionType "Adjustment", Reason "Stock Out". So for these two the sign decides.
+  const tt = (t.TransactionType ?? '').toLowerCase().replace(/[\s_-]+/g, '');
+  const q = Number(t.Quantity ?? 0);
+  if (q !== 0 && Number.isFinite(q)) {
+    if (tt === 'bill') return q < 0 ? 'CONSUMED' : 'SALES_RETURN';
+    if (tt === 'adjustment' || tt === 'stockadjustment' || tt === 'reducestock' || tt === 'addstock') return q < 0 ? 'LOSS' : 'GAIN';
+  }
   const s = text(t);
   if (!s) return 'UNKNOWN';
   // Supplier side: already booked by the supplier bill / debit note.
@@ -150,5 +160,8 @@ export function journalLines(
   }
   return lines;
 }
+
+/** Bump when the classification or valuation rules change: stored movements are then re-evaluated. */
+export const INVENTORY_RULES_VERSION = 2;
 
 export const inventoryExt = (day: string, seq: number) => `cl-inv-${day}-${seq}`;
