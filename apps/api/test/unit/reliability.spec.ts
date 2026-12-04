@@ -199,3 +199,19 @@ describe('per-clinic reconciliation time', () => {
     expect(reconcileDue(new Date('2026-12-05T05:30:00Z'), 'Asia/Dubai', '2026-12-03')).toBe('2026-12-04');
   });
 });
+
+describe('a failing Clinicea feed does not stop the poll', () => {
+  const { SyncError } = require('../../src/common/errors');
+  const svc = new PollingService({} as never, {} as never, {} as never, {} as never);
+  const guarded = (svc as unknown as { guarded: (f: unknown[], n: string, fn: () => Promise<boolean>) => Promise<boolean> }).guarded.bind(svc);
+  it('records the failed feed and carries on (Clinicea getDeletedBills 500, live 2026-12-04)', async () => {
+    const failed: { feed: string; error: string }[] = [];
+    expect(await guarded(failed, 'deletedBills', async () => { throw new SyncError('TRANSIENT', 'CLINICEA_500', 'getDeletedBills failed with 500'); })).toBe(false);
+    expect(await guarded(failed, 'payments', async () => true)).toBe(true);
+    expect(failed).toEqual([{ feed: 'deletedBills', error: 'getDeletedBills failed with 500' }]);
+  });
+  it('still stops for budget and credential problems', async () => {
+    await expect(guarded([], 'bills', async () => { throw new SyncError('RATE_LIMITED', 'CLINICEA_BUDGET', 'budget'); })).rejects.toThrow('budget');
+    await expect(guarded([], 'bills', async () => { throw new SyncError('AUTH', 'CLINICEA_401', 'key'); })).rejects.toThrow('key');
+  });
+});

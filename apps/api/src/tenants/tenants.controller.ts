@@ -154,7 +154,11 @@ export class TenantsController {
       if (!r.ready) throw new BadRequestException({ message: 'Finish setup before switching sync on', missing: r.items.filter((i) => !i.ok).map((i) => i.label) });
     }
     const current = await this.prisma.tenantSettings.findUnique({ where: { tenantId } });
-    const merged = { ...current, ...dto };
+    // Only the fields actually sent: the DTO instance carries every declared field, unset ones as
+    // undefined, and spreading those would blank the stored values (inventory could never be
+    // switched on from the screen, because syncPurchases read as unset).
+    const sent = Object.fromEntries(Object.entries(dto).filter(([, v]) => v !== undefined)) as Partial<SettingsDto>;
+    const merged = { ...current, ...sent };
     if (merged.syncInventory) {
       // Stock must reach the inventory account through the supplier bills before it can be used up.
       const missing = [

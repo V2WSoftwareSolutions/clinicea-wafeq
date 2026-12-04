@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { asSyncError } from '../common/errors';
 import { PrismaService } from '../common/prisma.service';
 import type { CliniceaBill, CliniceaPayment, CliniceaStockTransaction, CliniceaVoucher } from '../integrations/clinicea.types';
 import { CLINICEA_PAGE_SIZE } from '../integrations/clinicea.client';
@@ -82,18 +83,19 @@ export class PollingService {
     const tenant = await this.prisma.tenant.findUniqueOrThrow({ where: { id: tenantId }, include: { settings: true } });
     const start = tenant.settings?.syncStartDate ?? new Date(Date.now() - 86400_000);
     const client = await this.connections.clinicea(tenantId);
-    const result = { bills: 0, deleted: 0, payments: 0, vouchers: 0, stock: 0, queued: 0, complete: true };
+    const result = { bills: 0, deleted: 0, payments: 0, vouchers: 0, stock: 0, queued: 0, complete: true, failed: [] as { feed: string; error: string }[] };
+    const failed = result.failed;
 
-    const billsDone = await this.feed<CliniceaBill>(tenantId, 'bills', start, (since, page) => client.getBillChanges(since, page), async (b) => {
+    const billsDone = await this.guarded(failed, 'bills', () => this.feed<CliniceaBill>(tenantId, 'bills', start, (since, page) => client.getBillChanges(since, page), async (b) => {
       result.bills++;
       if (await this.changed(tenantId, 'BILL', b.ID, billFinancialHash(b), b.BillStatus, b.IsDeleted)) {
         await this.jobs.enqueue(tenantId, 'BILL', b.ID, 'POLL', { reference: b.InvoiceNo });
         result.queued++;
       }
       return parseClinicea(b.ModifiedDatetime);
-    });
+    }));
 
-    const deletedDone = await this.feed<CliniceaBill>(tenantId, 'deletedBills', start, (since, page) => client.getDeletedBills(since, page), async (b) => {
+    const deletedDone = await this.guarded(failed, 'deletedBills', () => this.feed<CliniceaBill>(tenantId, 'deletedBills', start, (since, page) => client.getDeletedBills(since, page), async (b) => {
       result.deleted++;
       const link = await this.prisma.externalLink.findUnique({ where: { tenantId_entityType_cliniceaId: { tenantId, entityType: 'INVOICE', cliniceaId: b.ID } } });
       if (link && link.wafeqStatus !== 'DELETED') {
@@ -101,9 +103,9 @@ export class PollingService {
         result.queued++;
       }
       return parseClinicea(b.ModifiedDatetime);
-    }, null); // v1 endpoint takes no page size
+    }, null)); // v1 endpoint takes no page size
 
-    const paymentsDone = await this.feed<CliniceaPayment>(tenantId, 'payments', start, (since, page) => client.getPaymentChanges(since, page), async (p) => {
+    const paymentsDone = await this.guarded(failed, 'payments', () => this.feed<CliniceaPayment>(tenantId, 'payments', start, (since, page) => client.getPaymentChanges(since, page), async (p) => {
       result.payments++;
       const voided = classifyPayment(p) === 'VOID';
       if (await this.changed(tenantId, 'PAYMENT', p.ID, paymentHash(p), voided ? 'VOID' : '', voided)) {
@@ -112,33 +114,50 @@ export class PollingService {
         result.queued++;
       }
       return parseClinicea(p.ModifiedDatetime);
-    });
+    }));
 
     // Purchase side: expense vouchers, stock received from vendors (bills), returns (debit notes).
     let vouchersDone = true;
     if (tenant.settings?.syncPurchases) {
-      vouchersDone = await this.feed<CliniceaVoucher>(tenantId, 'vouchers', start, (since, page) => client.getVoucherChanges(since, page), async (v) => {
+      vouchersDone = await this.guarded(failed, 'vouchers', () => this.feed<CliniceaVoucher>(tenantId, 'vouchers', start, (since, page) => client.getVoucherChanges(since, page), async (v) => {
         result.vouchers++;
         if (await this.voucherChanged(tenantId, v)) {
           await this.jobs.enqueue(tenantId, 'VOUCHER', v.ID, 'POLL', { reference: `Voucher ${v.InvoiceNo ?? v.ID}`, context: { payload: v } });
           result.queued++;
         }
         return parseClinicea(v.ModifiedDatetime);
-      });
+      }));
     }
 
     // Inventory valuation: every stock movement is stored; closed days are journalled by the scheduler.
     let stockDone = true;
     if (tenant.settings?.syncInventory) {
-      stockDone = await this.feed<CliniceaStockTransaction>(tenantId, 'stock', start, (since, page) => client.getStockTransactionPage(since, page), async (t) => {
+      stockDone = await this.guarded(failed, 'stock', () => this.feed<CliniceaStockTransaction>(tenantId, 'stock', start, (since, page) => client.getStockTransactionPage(since, page), async (t) => {
         result.stock++;
         return this.inventory.record(tenantId, tenant.timezone, t);
-      });
+      }));
     }
 
     result.complete = billsDone && deletedDone && paymentsDone && vouchersDone && stockDone;
     this.log.log(`Tenant ${tenantId}: polled ${JSON.stringify(result)}`);
     return result;
+  }
+
+  /**
+   * One feed failing (e.g. Clinicea's deleted-bills endpoint answering 500, live 2026-12-04) must not
+   * stop the others: its saved progress stays and it is retried at the next poll. Running out of
+   * Clinicea budget or a rejected key still stops the whole poll.
+   */
+  private async guarded(failed: { feed: string; error: string }[], feed: string, fn: () => Promise<boolean>): Promise<boolean> {
+    try {
+      return await fn();
+    } catch (e) {
+      const err = asSyncError(e);
+      if (err.errorClass === 'RATE_LIMITED' || err.errorClass === 'AUTH') throw e;
+      failed.push({ feed, error: err.message });
+      this.log.warn({ msg: `Poll feed ${feed} failed; the other feeds continue and it is retried next poll`, feed, errorCode: err.code, error: err.message });
+      return false;
+    }
   }
 
   /**
@@ -196,6 +215,9 @@ export class PollingService {
   private async changed(tenantId: string, kind: 'BILL' | 'PAYMENT', id: string, hash: string, status: string | undefined, deleted: boolean | undefined) {
     const snap = await this.prisma.sourceSnapshot.findUnique({ where: { tenantId_kind_cliniceaId: { tenantId, kind, cliniceaId: id } } });
     if (!snap) return true;
+    // Deleted in Clinicea and already handled as deleted here: nothing more to do (without this a
+    // deleted bill was re-queued, and re-read from Clinicea, at every poll).
+    if (deleted && snap.isDeleted) return false;
     if (snap.hash !== hash) return true;
     if (!!deleted !== snap.isDeleted) return true;
     const rawStatus = kind === 'BILL' ? ((snap.raw as { BillStatus?: string })?.BillStatus ?? '') : snap.isDeleted ? 'VOID' : '';

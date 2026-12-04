@@ -904,8 +904,9 @@ function Tools({ tenantId }: { tenantId: string }) {
           </p>
           <div>
             <Button disabled={act.busy} onClick={() => act.run(async () => {
-              const r = await api<{ bills: number; deleted: number; payments: number; vouchers?: number; queued: number }>(`/api/tenants/${tenantId}/sync/poll-now`, { method: 'POST' });
-              setOut(t('toolsPollResult', { bills: r.bills, deleted: r.deleted, payments: r.payments, vouchers: r.vouchers ?? 0, queued: r.queued }));
+              const r = await api<{ bills: number; deleted: number; payments: number; vouchers?: number; queued: number; failed?: { feed: string; error: string }[] }>(`/api/tenants/${tenantId}/sync/poll-now`, { method: 'POST' });
+              const failed = (r.failed ?? []).map((f) => `${t(`toolsFeed_${f.feed}`)} (${f.error})`).join('; ');
+              setOut(t('toolsPollResult', { bills: r.bills, deleted: r.deleted, payments: r.payments, vouchers: r.vouchers ?? 0, queued: r.queued }) + (failed ? ' ' + t('toolsPollFailed', { feeds: failed }) : ''));
             })}>
               {t('toolsPollNow')}
             </Button>

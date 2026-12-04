@@ -28,7 +28,8 @@ export class ReversalSync {
       await this.links.markBillDeleted(ctx, billId, localDate(new Date().toISOString(), ctx.timezone) as string);
     }
     const link = await this.links.get(ctx, 'INVOICE', billId);
-    if (!link || link.wafeqStatus === 'DELETED') return { status: 'SKIPPED', summary: 'Deleted in Clinicea; nothing was in Wafeq', reference: bill?.InvoiceNo };
+    if (!link) return { status: 'SKIPPED', summary: 'Deleted in Clinicea; nothing was in Wafeq', reference: bill?.InvoiceNo };
+    if (link.wafeqStatus === 'DELETED') return { status: 'SKIPPED', summary: 'Deleted in Clinicea; already removed from Wafeq', reference: bill?.InvoiceNo ?? link.reference ?? undefined };
     const inv = await ctx.wafeq.getInvoice(link.wafeqId);
     if (!inv) {
       await this.links.mark(link.id, { wafeqStatus: 'DELETED' });
