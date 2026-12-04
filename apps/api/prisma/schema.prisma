@@ -1,0 +1,459 @@
+// Clinicea -> Wafeq multi-tenant integration
+// Shared MySQL database with tenantId isolation. Every tenant-owned table carries
+// tenantId and every unique key starts with it, so a move to database-per-tenant
+// only means pointing PrismaClient at another datasource.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+enum TenantStatus {
+  ACTIVE
+  PAUSED
+  DISABLED
+}
+
+enum TenantRole {
+  TENANT_ADMIN
+  SUPPORT
+}
+
+enum ConnectionStatus {
+  NOT_CONFIGURED
+  CONNECTED
+  ERROR
+}
+
+enum EntityType {
+  CONTACT
+  INVOICE
+  CREDIT_NOTE
+  PAYMENT
+  EXPENSE
+  BILL
+  DEBIT_NOTE
+  BILL_PAYMENT
+}
+
+enum JobEntity {
+  BILL
+  PAYMENT
+  DELETED_BILL
+  /// A Clinicea income/expense voucher: paid expense, stock received from a vendor, or a return to a vendor.
+  VOUCHER
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  WAITING_DEPENDENCY
+  SUCCEEDED
+  SKIPPED
+  FAILED
+  DEAD
+}
+
+enum JobTrigger {
+  WEBHOOK
+  POLL
+  MANUAL
+  DEPENDENCY
+}
+
+enum EventStatus {
+  RECEIVED
+  QUEUED
+  DUPLICATE
+  IGNORED
+  REJECTED
+}
+
+enum ReconStatus {
+  MATCHED
+  MISMATCH
+  CLOSING_MISMATCH
+  PENDING
+}
+
+model Tenant {
+  id            String       @id @default(uuid())
+  name          String
+  legalName     String?
+  trn           String?
+  contactEmail  String?
+  status        TenantStatus @default(ACTIVE)
+  timezone      String       @default("Asia/Dubai")
+  currency      String       @default("AED")
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  settings      TenantSettings?
+  clinicea      CliniceaConnection?
+  wafeq         WafeqConnection?
+  members       TenantUser[]
+  clinics       ClinicMapping[]
+  taxes         TaxMapping[]
+  incomeAccts   IncomeAccountMapping[]
+  paymentModes  PaymentModeMapping[]
+  links         ExternalLink[]
+  events        WebhookEvent[]
+  jobs          SyncJob[]
+  cursors       SyncCursor[]
+  snapshots     SourceSnapshot[]
+  recon         ReconciliationDay[]
+  expenseAccounts ExpenseAccountMapping[]
+  purchaseTaxes PurchaseTaxMapping[]
+}
+
+/// Sync behaviour per tenant (decisions D2, D3, D6 in the analysis document)
+model TenantSettings {
+  tenantId            String   @id
+  tenant              Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  syncEnabled         Boolean  @default(false)
+  syncStartDate       DateTime? @db.Date
+  finalizeInvoices    Boolean  @default(true)
+  reissueOnEdit       Boolean  @default(false)
+  totalsTolerance     Decimal  @default(0.01) @db.Decimal(10, 2)
+  pollIntervalMinutes Int      @default(60)
+  /// Purchase side: expense vouchers, supplier bills for stock received, debit notes for returns.
+  syncPurchases       Boolean  @default(false)
+  /// Wafeq account for bills written off in Clinicea (bad debt). Null = book against the income account.
+  writeOffAccountId   String?
+  updatedAt           DateTime @updatedAt
+}
+
+model User {
+  id           String       @id @default(uuid())
+  email        String       @unique
+  name         String
+  passwordHash String
+  isSuperAdmin Boolean      @default(false)
+  isActive     Boolean      @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime     @default(now())
+  memberships  TenantUser[]
+  refreshTokens RefreshToken[]
+}
+
+model TenantUser {
+  tenantId  String
+  userId    String
+  role      TenantRole
+  createdAt DateTime   @default(now())
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, userId])
+  @@index([userId])
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model CliniceaConnection {
+  tenantId         String           @id
+  tenant           Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  apiKeyEnc        String?          @db.Text
+  apiKeyLast4      String?
+  headOrgId        String?
+  webhookTokenHash String?
+  webhookTokenSetAt DateTime?
+  /// Clinicea allows a full-history getChanges backfill only once per feed, so the clinic and
+  /// tax lists are kept here and refreshed incrementally from referenceSyncedAt.
+  clinicsJson      Json?
+  taxesJson        Json?
+  referenceSyncedAt DateTime?
+  status           ConnectionStatus @default(NOT_CONFIGURED)
+  lastError        String?          @db.Text
+  lastTestedAt     DateTime?
+  updatedAt        DateTime         @updatedAt
+}
+
+model WafeqConnection {
+  tenantId         String           @id
+  tenant           Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  apiKeyEnc        String?          @db.Text
+  apiKeyLast4      String?
+  organizationId   String?
+  organizationName String?
+  hasVatTrn        Boolean?
+  status           ConnectionStatus @default(NOT_CONFIGURED)
+  lastError        String?          @db.Text
+  lastTestedAt     DateTime?
+  updatedAt        DateTime         @updatedAt
+}
+
+/// Clinicea clinic (child organisation) -> Wafeq cost centre (required) and branch (optional). Decision D5.
+model ClinicMapping {
+  id                String  @id @default(uuid())
+  tenantId          String
+  cliniceaClinicId  String
+  clinicName        String
+  wafeqCostCenterId String?
+  wafeqBranchId     String?
+  /// Wafeq PlaceOfSupplyEnum (emirate), required on UAE VAT invoices: DUBAI, SHARJAH, ABU_DHABI ...
+  placeOfSupply     String  @default("DUBAI")
+  enabled           Boolean @default(true)
+  tenant            Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, cliniceaClinicId])
+}
+
+model TaxMapping {
+  id             String  @id @default(uuid())
+  tenantId       String
+  cliniceaTaxId  String
+  cliniceaName   String
+  ratePercent    Decimal @db.Decimal(6, 3)
+  wafeqTaxRateId String
+  tenant         Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, cliniceaTaxId])
+}
+
+/// itemCategory "*" = default for the item type; itemType "*" = default for everything.
+model IncomeAccountMapping {
+  id             String @id @default(uuid())
+  tenantId       String
+  itemType       String @default("*")
+  itemCategory   String @default("*")
+  wafeqAccountId String
+  tenant         Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, itemType, itemCategory])
+}
+
+/// Clinicea expense head ("AccountHead", e.g. "Stock", "Rent") -> Wafeq expense or inventory account. "*" = default.
+model ExpenseAccountMapping {
+  id             String @id @default(uuid())
+  tenantId       String
+  accountHead    String @default("*")
+  wafeqAccountId String
+  tenant         Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, accountHead])
+}
+
+/// Clinicea tax on purchases (by tax key, as on sales) -> Wafeq PURCHASE tax rate. "*" = default.
+/// Stock vouchers carry no tax name, so the default applies to them.
+model PurchaseTaxMapping {
+  id             String  @id @default(uuid())
+  tenantId       String
+  cliniceaTaxKey String  @default("*")
+  ratePercent    Decimal @default(5) @db.Decimal(6, 3)
+  wafeqTaxRateId String
+  tenant         Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, cliniceaTaxKey])
+}
+
+model PaymentModeMapping {
+  id             String @id @default(uuid())
+  tenantId       String
+  paymentMode    String
+  wafeqAccountId String
+  tenant         Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, paymentMode])
+}
+
+/// One row per Clinicea record that exists in Wafeq. Replaces the four per-type mapping tables.
+model ExternalLink {
+  id           String     @id @default(uuid())
+  tenantId     String
+  entityType   EntityType
+  cliniceaId   String
+  wafeqId      String
+  externalId   String
+  sourceHash   String?
+  wafeqStatus  String?
+  amount       Decimal?   @db.Decimal(14, 2)
+  taxAmount    Decimal?   @db.Decimal(14, 2)
+  clinicId     String?
+  docDate      DateTime?  @db.Date
+  reference    String?
+  /// For credit notes: the invoice they reverse. For invoices: the credit note issued against them.
+  relatedCliniceaId String?
+  /// Wafeq contact the document was issued to (payments must use the same contact).
+  contactWafeqId String?
+  drift        String?    @db.Text
+  lastSyncedAt DateTime   @default(now())
+  createdAt    DateTime   @default(now())
+  tenant       Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, entityType, cliniceaId])
+  @@index([tenantId, entityType, wafeqId])
+  @@index([tenantId, docDate])
+}
+
+model WebhookEvent {
+  id          String      @id @default(uuid())
+  tenantId    String
+  dedupeKey   String
+  module      String?
+  operation   String?
+  cliniceaId  String?
+  payload     Json
+  status      EventStatus @default(RECEIVED)
+  note        String?
+  jobId       String?
+  receivedAt  DateTime    @default(now())
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, dedupeKey])
+  @@index([tenantId, receivedAt])
+}
+
+model SyncJob {
+  id            String     @id @default(uuid())
+  tenantId      String
+  entity        JobEntity
+  cliniceaId    String
+  /// "1" while the job is PENDING/RUNNING/WAITING_DEPENDENCY, null otherwise: one live job per record.
+  activeLock    String?    @default("1")
+  status        JobStatus  @default(PENDING)
+  trigger       JobTrigger
+  attempts      Int        @default(0)
+  maxAttempts   Int        @default(6)
+  nextRunAt     DateTime   @default(now())
+  rerun         Boolean    @default(false)
+  dependsOn     String?
+  reference     String?
+  wafeqRef      String?
+  errorClass    String?
+  errorCode     String?
+  lastError     String?    @db.Text
+  /// Hints for the worker, e.g. the bill IDs a payment belongs to (Clinicea has no get-payment-by-ID endpoint).
+  context       Json?
+  warnings      Json?
+  result        Json?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+  finishedAt    DateTime?
+  tenant        Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  attemptsLog   SyncAttempt[]
+
+  @@unique([tenantId, entity, cliniceaId, activeLock])
+  @@index([tenantId, status])
+  @@index([status, nextRunAt])
+  @@index([createdAt])
+}
+
+model SyncAttempt {
+  id         String   @id @default(uuid())
+  jobId      String
+  startedAt  DateTime @default(now())
+  durationMs Int?
+  outcome    String
+  steps      Json?
+  error      String?  @db.Text
+  job        SyncJob  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId])
+}
+
+model SyncCursor {
+  tenantId  String
+  feed      String
+  /// Committed bookmark: everything changed before this was read completely.
+  cursor    DateTime
+  /// A poll in progress: the window being read, the next page to read and the newest change seen.
+  /// Lets a poll that runs out of Clinicea budget resume instead of re-reading the same pages.
+  pendingSince DateTime?
+  pendingMax   DateTime?
+  resumePage   Int      @default(1)
+  updatedAt DateTime @updatedAt
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, feed])
+}
+
+/// Latest normalised copy of each Clinicea bill/payment the middleware has read.
+/// Used for reconciliation control totals and change detection.
+model SourceSnapshot {
+  id         String    @id @default(uuid())
+  tenantId   String
+  kind       String
+  cliniceaId String
+  clinicId   String?
+  docDate    DateTime? @db.Date
+  /// Second reconciliation date: the day a bill was cancelled, exchanged or deleted, or the day a
+  /// supplier bill was paid / a supplier return refunded (vouchers). See snapshotDates() in classify.ts.
+  reversalDate DateTime? @db.Date
+  docType    String
+  total      Decimal   @db.Decimal(14, 2)
+  tax        Decimal   @default(0) @db.Decimal(14, 2)
+  isDeleted  Boolean   @default(false)
+  hash       String
+  reference  String?
+  raw        Json
+  updatedAt  DateTime  @updatedAt
+  tenant     Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, kind, cliniceaId])
+  @@index([tenantId, docDate])
+}
+
+model ReconciliationDay {
+  id            String      @id @default(uuid())
+  tenantId      String
+  clinicId      String
+  date          DateTime    @db.Date
+  cliniceaBills    Decimal  @default(0) @db.Decimal(14, 2)
+  cliniceaReturns  Decimal  @default(0) @db.Decimal(14, 2)
+  cliniceaPayments Decimal  @default(0) @db.Decimal(14, 2)
+  cliniceaVat      Decimal  @default(0) @db.Decimal(14, 2)
+  wafeqInvoices    Decimal  @default(0) @db.Decimal(14, 2)
+  wafeqCreditNotes Decimal  @default(0) @db.Decimal(14, 2)
+  wafeqPayments    Decimal  @default(0) @db.Decimal(14, 2)
+  wafeqVat         Decimal  @default(0) @db.Decimal(14, 2)
+  /// Purchase side (vouchers): expenses + supplier bills, supplier returns, net paid to suppliers.
+  cliniceaPurchases        Decimal  @default(0) @db.Decimal(14, 2)
+  cliniceaPurchaseReturns  Decimal  @default(0) @db.Decimal(14, 2)
+  cliniceaSupplierPayments Decimal  @default(0) @db.Decimal(14, 2)
+  wafeqPurchases           Decimal  @default(0) @db.Decimal(14, 2)
+  wafeqDebitNotes          Decimal  @default(0) @db.Decimal(14, 2)
+  wafeqSupplierPayments    Decimal  @default(0) @db.Decimal(14, 2)
+  /// Input VAT on the day's Wafeq expenses, bills and debit notes (Clinicea vouchers carry no VAT figure).
+  wafeqInputVat            Decimal  @default(0) @db.Decimal(14, 2)
+  closingBills     Decimal? @db.Decimal(14, 2)
+  closingPayments  Decimal? @db.Decimal(14, 2)
+  closingRefunds   Decimal? @db.Decimal(14, 2)
+  difference       Decimal  @default(0) @db.Decimal(14, 2)
+  status        ReconStatus @default(PENDING)
+  details       Json?
+  computedAt    DateTime    @default(now())
+  tenant        Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, clinicId, date])
+}
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  tenantId    String?
+  actorUserId String?
+  actorEmail  String?
+  action      String
+  target      String?
+  details     Json?
+  ip          String?
+  at          DateTime @default(now())
+
+  @@index([tenantId, at])
+  @@index([at])
+}

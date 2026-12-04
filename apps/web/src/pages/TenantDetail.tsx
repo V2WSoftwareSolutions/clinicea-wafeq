@@ -1,0 +1,931 @@
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import { Alert, Badge, Button, Card, Empty, Field, Input, PageHeader, Select, Tabs, Toggle } from '../components/ui';
+import { useT, type TFn } from '../i18n';
+import { api, fmtDate, timeAgo } from '../lib/api';
+import { useAuth } from '../lib/auth';
+import { useAction, useApi } from '../lib/hooks';
+
+interface Conn {
+  clinicea: { status: string; apiKeyLast4: string | null; lastTestedAt: string | null; lastError: string | null; webhookConfigured: boolean; webhookTokenSetAt: string | null };
+  wafeq: { status: string; apiKeyLast4: string | null; organizationId: string | null; organizationName: string | null; hasVatTrn: boolean | null; lastTestedAt: string | null; lastError: string | null };
+}
+interface Tenant {
+  id: string;
+  name: string;
+  legalName: string | null;
+  trn: string | null;
+  contactEmail: string | null;
+  status: string;
+  timezone: string;
+  currency: string;
+  settings: Settings | null;
+  connections: Conn;
+}
+interface Settings {
+  syncEnabled: boolean;
+  syncStartDate: string | null;
+  finalizeInvoices: boolean;
+  reissueOnEdit: boolean;
+  totalsTolerance: string | number;
+  pollIntervalMinutes: number;
+  syncPurchases?: boolean;
+  writeOffAccountId?: string | null;
+}
+interface Readiness {
+  ready: boolean;
+  items: { key: string; label: string; ok: boolean }[];
+}
+type TestResult = { ok: boolean; error?: string; warning?: string };
+
+const NS = 'tenantDetail';
+
+/** Renders a translated sentence with a menu path (kept in Latin, left-to-right) in place of "{path}". */
+function withPath(s: string, path: string): ReactNode {
+  const [before, after = ''] = s.split('{path}');
+  return (
+    <>
+      {before}
+      <bdi dir="ltr">{path}</bdi>
+      {after}
+    </>
+  );
+}
+
+/** Readiness labels come from the API in English; show ours when we know the key. */
+function readinessLabel(t: TFn, key: string, fallback: string) {
+  const k = `readiness${key.charAt(0).toUpperCase()}${key.slice(1)}`;
+  const s = t(k);
+  return s === `${NS}.${k}` ? fallback : s;
+}
+
+export function TenantDetailPage() {
+  const t = useT(NS);
+  const { tenantId = '' } = useParams();
+  const { canConfigure, me } = useAuth();
+  const { data: tenant, reload, error } = useApi<Tenant>(`/api/tenants/${tenantId}`);
+  const { data: ready, reload: reloadReady } = useApi<Readiness>(`/api/tenants/${tenantId}/readiness`);
+  const [tab, setTab] = useState('setup');
+  const editable = canConfigure(tenantId);
+  const refresh = () => {
+    reload();
+    reloadReady();
+  };
+  if (error) return <Alert tone="bad">{error}</Alert>;
+  if (!tenant) return <div className="muted">{t('common.loading')}</div>;
+  return (
+    <div>
+      <PageHeader
+        title={tenant.name}
+        subtitle={
+          <span className="row gap-sm wrap">
+            <Badge status={tenant.status} /> {tenant.settings?.syncEnabled ? t('syncOn') : t('syncOff')} · <span dir="ltr">{tenant.currency}</span> · <span dir="ltr">{tenant.timezone}</span>
+          </span>
+        }
+        actions={<Link to={`/monitor?tenantId=${tenant.id}`}>{t('openMonitor')}</Link>}
+      />
+      <Tabs
+        active={tab}
+        onChange={setTab}
+        tabs={[
+          { id: 'setup', label: t('tabConnections') },
+          { id: 'mappings', label: t('tabMappings') },
+          { id: 'settings', label: t('tabSettings') },
+          { id: 'users', label: t('tabUsers') },
+          { id: 'tools', label: t('tabTools') },
+        ]}
+      />
+      {tab === 'setup' && <Setup tenant={tenant} ready={ready} editable={editable} onChange={refresh} />}
+      {tab === 'mappings' && <Mappings tenantId={tenant.id} editable={editable} syncPurchases={!!tenant.settings?.syncPurchases} onSaved={refresh} />}
+      {tab === 'settings' && <SettingsTab tenant={tenant} ready={ready} editable={editable} superAdmin={!!me?.isSuperAdmin} onSaved={refresh} />}
+      {tab === 'users' && <Users tenantId={tenant.id} editable={editable} />}
+      {tab === 'tools' && <Tools tenantId={tenant.id} />}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- connections
+
+function Setup({ tenant, ready, editable, onChange }: { tenant: Tenant; ready: Readiness | null; editable: boolean; onChange: () => void }) {
+  const t = useT(NS);
+  const c = tenant.connections;
+  const [cKey, setCKey] = useState('');
+  const [wKey, setWKey] = useState('');
+  const [hook, setHook] = useState<{ webhookUrl: string; perEvent: { module: string; operation: string; url: string }[] } | null>(null);
+  const [orgs, setOrgs] = useState<{ id: string; name?: string }[]>([]);
+  const [msg, setMsg] = useState<{ tone: 'good' | 'bad'; text: string; warning?: string } | null>(null);
+  const act = useAction();
+
+  const result = (r: TestResult, what: string) =>
+    setMsg(r.ok ? { tone: 'good', text: t('connConnected', { what }), warning: r.warning } : { tone: 'bad', text: t('connFailed', { what, error: r.error ?? '' }), warning: r.warning });
+
+  const keyLast4 = (last4: string | null) =>
+    last4 ? (
+      <code dir="ltr">•••• {last4}</code>
+    ) : (
+      t('connNotSet')
+    );
+
+  return (
+    <div className="stack">
+      {ready && (
+        <Card title={t('readinessTitle')} actions={ready.ready ? <Badge status="ACTIVE" label={t('readinessReady')} /> : <Badge status="PAUSED" label={t('readinessIncomplete')} />}>
+          <ul className="checklist">
+            {ready.items.map((i) => (
+              <li key={i.key}>
+                <span className={`dot ${i.ok ? 'dot-ok' : 'dot-no'}`}>{i.ok ? '✓' : '·'}</span>
+                <span className={i.ok ? '' : 'muted'}>{readinessLabel(t, i.key, i.label)}</span>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+      {msg && <Alert tone={msg.tone}>{msg.text}</Alert>}
+      {msg?.warning && <Alert tone="warn">{msg.warning}</Alert>}
+      {act.error && <Alert tone="bad">{act.error}</Alert>}
+      <div className="grid grid-2">
+        <Card title="Clinicea" actions={<Badge status={c.clinicea.status} />}>
+          <div className="stack">
+            <dl className="kv">
+              <dt>{t('connApiKey')}</dt>
+              <dd>{keyLast4(c.clinicea.apiKeyLast4)}</dd>
+              <dt>{t('connLastTested')}</dt>
+              <dd>{fmtDate(c.clinicea.lastTestedAt)}</dd>
+              {c.clinicea.lastError && (
+                <>
+                  <dt>{t('connLastError')}</dt>
+                  <dd className="small" style={{ color: 'var(--bad)' }}>
+                    {c.clinicea.lastError}
+                  </dd>
+                </>
+              )}
+            </dl>
+            {editable && (
+              <>
+                <Field label={c.clinicea.apiKeyLast4 ? t('connReplaceApiKey') : t('connApiKey')} hint={withPath(t('connCliniceaKeyHint'), 'Clinicea › Tools › Organization › Integrations › Clinicea API')}>
+                  <Input type="password" dir="ltr" autoComplete="off" value={cKey} onChange={(e) => setCKey(e.target.value)} placeholder={t('connPasteKey')} />
+                </Field>
+                <div className="row gap">
+                  <Button
+                    variant="primary"
+                    disabled={act.busy || cKey.length < 8}
+                    onClick={() =>
+                      act.run(async () => {
+                        result(await api<TestResult>(`/api/tenants/${tenant.id}/connections/clinicea`, { method: 'PUT', body: { apiKey: cKey } }), 'Clinicea');
+                        setCKey('');
+                        onChange();
+                      })
+                    }
+                  >
+                    {t('connSaveAndTest')}
+                  </Button>
+                  {c.clinicea.apiKeyLast4 && (
+                    <Button disabled={act.busy} onClick={() => act.run(async () => (result(await api<TestResult>(`/api/tenants/${tenant.id}/connections/clinicea/test`, { method: 'POST' }), 'Clinicea'), onChange()))}>
+                      {t('connTest')}
+                    </Button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </Card>
+
+        <Card title="Wafeq" actions={<Badge status={c.wafeq.status} />}>
+          <div className="stack">
+            <dl className="kv">
+              <dt>{t('connApiKey')}</dt>
+              <dd>{keyLast4(c.wafeq.apiKeyLast4)}</dd>
+              <dt>{t('connOrganisation')}</dt>
+              <dd>{c.wafeq.organizationName ?? '—'}</dd>
+              <dt>{t('connVatTrn')}</dt>
+              <dd>{c.wafeq.hasVatTrn === null ? '—' : c.wafeq.hasVatTrn ? t('common.yes') : <span style={{ color: 'var(--bad)' }}>{t('connVatTrnMissing')}</span>}</dd>
+              <dt>{t('connLastTested')}</dt>
+              <dd>{fmtDate(c.wafeq.lastTestedAt)}</dd>
+              {c.wafeq.lastError && (
+                <>
+                  <dt>{t('connLastError')}</dt>
+                  <dd className="small" style={{ color: 'var(--bad)' }}>
+                    {c.wafeq.lastError}
+                  </dd>
+                </>
+              )}
+            </dl>
+            {editable && (
+              <>
+                <Field label={c.wafeq.apiKeyLast4 ? t('connReplaceApiKey') : t('connApiKey')} hint={withPath(t('connWafeqKeyHint'), 'Wafeq › Settings › Developer settings › API keys')}>
+                  <Input type="password" dir="ltr" autoComplete="off" value={wKey} onChange={(e) => setWKey(e.target.value)} placeholder={t('connPasteKey')} />
+                </Field>
+                <div className="row gap">
+                  <Button
+                    variant="primary"
+                    disabled={act.busy || wKey.length < 8}
+                    onClick={() =>
+                      act.run(async () => {
+                        const r = await api<TestResult & { organizations?: { id: string; name?: string }[] }>(`/api/tenants/${tenant.id}/connections/wafeq`, { method: 'PUT', body: { apiKey: wKey } });
+                        result(r, 'Wafeq');
+                        setOrgs(r.organizations ?? []);
+                        setWKey('');
+                        onChange();
+                      })
+                    }
+                  >
+                    {t('connSaveAndTest')}
+                  </Button>
+                  {c.wafeq.apiKeyLast4 && (
+                    <Button disabled={act.busy} onClick={() => act.run(async () => {
+                      const r = await api<TestResult & { organizations?: { id: string; name?: string }[] }>(`/api/tenants/${tenant.id}/connections/wafeq/test`, { method: 'POST' });
+                      result(r, 'Wafeq');
+                      setOrgs(r.organizations ?? []);
+                      onChange();
+                    })}>
+                      {t('connTest')}
+                    </Button>
+                  )}
+                </div>
+                {orgs.length > 1 && (
+                  <Field label={t('connOrganisation')} hint={t('connOrganisationHint')}>
+                    <Select
+                      value={c.wafeq.organizationId ?? ''}
+                      placeholder={t('choose')}
+                      options={orgs.map((o) => ({ value: o.id, label: o.name ?? o.id }))}
+                      onChange={(e) => act.run(async () => (await api(`/api/tenants/${tenant.id}/connections/wafeq/organization`, { method: 'POST', body: { organizationId: e.target.value } }), onChange()))}
+                    />
+                  </Field>
+                )}
+              </>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      <Card title={t('hookTitle')} actions={c.clinicea.webhookConfigured ? <span className="muted small">{t('hookCreated', { ago: timeAgo(c.clinicea.webhookTokenSetAt) })}</span> : <Badge status="NOT_CONFIGURED" />}>
+        <div className="stack">
+          <p className="muted" style={{ margin: 0 }}>
+            {withPath(t('hookIntro'), 'Tools › Organization › Integrations › Webhooks › + Add New')}
+          </p>
+          {editable && (
+            <div>
+              <Button
+                variant={c.clinicea.webhookConfigured ? 'secondary' : 'primary'}
+                disabled={act.busy}
+                onClick={() => {
+                  if (c.clinicea.webhookConfigured && !confirm(t('hookConfirmRegenerate'))) return;
+                  act.run(async () => {
+                    setHook(await api(`/api/tenants/${tenant.id}/connections/clinicea/webhook-token`, { method: 'POST' }));
+                    onChange();
+                  });
+                }}
+              >
+                {c.clinicea.webhookConfigured ? t('hookRegenerate') : t('hookGenerate')}
+              </Button>
+            </div>
+          )}
+          {hook && (
+            <>
+              <Alert tone="warn">{t('hookCopyNow')}</Alert>
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>{t('hookModule')}</th>
+                    <th>{t('hookOperation')}</th>
+                    <th>{t('hookUrl')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {hook.perEvent.map((e) => (
+                    <tr key={e.url}>
+                      <td dir="ltr">{e.module}</td>
+                      <td dir="ltr">{e.operation}</td>
+                      <td>
+                        <div className="copy">
+                          <Input readOnly dir="ltr" value={e.url} onFocus={(ev) => ev.target.select()} aria-label={t('hookUrl')} />
+                          <Button size="sm" onClick={() => navigator.clipboard?.writeText(e.url)}>
+                            {t('common.copy')}
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- mappings
+
+interface Mappings {
+  clinics: { cliniceaClinicId: string; clinicName: string; wafeqCostCenterId: string | null; wafeqBranchId: string | null; placeOfSupply: string; enabled: boolean }[];
+  taxes: { cliniceaTaxId: string; cliniceaName: string; ratePercent: number; wafeqTaxRateId: string }[];
+  income: { itemType: string; itemCategory: string; wafeqAccountId: string }[];
+  paymentModes: { paymentMode: string; wafeqAccountId: string }[];
+  /** accountHead "*" is the default row. */
+  expenseAccounts: { accountHead: string; wafeqAccountId: string }[];
+  /** cliniceaTaxKey "*" is the default row; others look like "name:VAT - 5%". */
+  purchaseTaxes: { cliniceaTaxKey: string; ratePercent: number; wafeqTaxRateId: string }[];
+}
+type Opt = { id: string; label: string; rate?: number };
+/** Wafeq PlaceOfSupplyEnum: required on UAE VAT invoices. Labels are "emirate<CODE>" keys. */
+const EMIRATES = ['ABU_DHABI', 'AJMAN', 'DUBAI', 'FUJAIRAH', 'RAS_AL_KHAIMAH', 'SHARJAH', 'UMM_AL_QUWAIN', 'OUTSIDE_UAE'];
+interface WLook {
+  incomeAccounts: Opt[];
+  paymentAccounts: Opt[];
+  taxRates: Opt[];
+  costCenters: Opt[];
+  branches: Opt[];
+  expenseAccounts?: (Opt & { group: 'EXPENSE' | 'ASSET' })[];
+  purchaseTaxRates?: Opt[];
+}
+/** Wafeq account groups offered for expense heads, in display order, with their label keys. */
+const EXPENSE_GROUPS = [
+  ['EXPENSE', 'mapExpenseGroupExpense'],
+  ['ASSET', 'mapExpenseGroupAsset'],
+] as const;
+interface CLook {
+  clinics: { id: string; name: string }[];
+  taxes: { id: string; name: string; rate: number }[];
+  paymentModes: string[];
+  expenseHeads?: string[];
+  purchaseTaxes?: { key: string; name: string; rate: number }[];
+}
+
+function Mappings({ tenantId, editable, syncPurchases, onSaved }: { tenantId: string; editable: boolean; syncPurchases: boolean; onSaved: () => void }) {
+  const t = useT(NS);
+  const { data: saved, reload } = useApi<Mappings>(`/api/tenants/${tenantId}/mappings`);
+  const w = useApi<WLook>(`/api/tenants/${tenantId}/lookups/wafeq`);
+  const c = useApi<CLook>(`/api/tenants/${tenantId}/lookups/clinicea`);
+  const [m, setM] = useState<Mappings | null>(null);
+  const [okMsg, setOk] = useState(false);
+  const act = useAction();
+
+  useEffect(() => {
+    if (!saved || !c.data) return;
+    const savedExpense = saved.expenseAccounts ?? [];
+    const savedPurchaseTax = saved.purchaseTaxes ?? [];
+    // Merge: every Clinicea clinic and tax appears, with what was saved for it.
+    setM({
+      clinics: c.data.clinics.map((x) => saved.clinics.find((s) => s.cliniceaClinicId === x.id) ?? { cliniceaClinicId: x.id, clinicName: x.name, wafeqCostCenterId: null, wafeqBranchId: null, placeOfSupply: 'DUBAI', enabled: true }),
+      taxes: [
+        ...c.data.taxes.map((x) => saved.taxes.find((s) => s.cliniceaTaxId === x.id) ?? { cliniceaTaxId: x.id, cliniceaName: x.name, ratePercent: x.rate, wafeqTaxRateId: '' }),
+        ...saved.taxes.filter((s) => !c.data!.taxes.some((x) => x.id === s.cliniceaTaxId)),
+      ],
+      income: saved.income.length ? saved.income : [{ itemType: '*', itemCategory: '*', wafeqAccountId: '' }],
+      paymentModes: [...new Set([...c.data.paymentModes, ...saved.paymentModes.map((p) => p.paymentMode)])].map((mode) => saved.paymentModes.find((p) => p.paymentMode === mode) ?? { paymentMode: mode, wafeqAccountId: '' }),
+      // Purchases: the default row ("*") first, then every Clinicea head / purchase tax, live or saved.
+      expenseAccounts: ['*', ...new Set([...(c.data.expenseHeads ?? []), ...savedExpense.map((x) => x.accountHead)].filter((h) => h !== '*'))].map((head) => savedExpense.find((x) => x.accountHead === head) ?? { accountHead: head, wafeqAccountId: '' }),
+      purchaseTaxes: ['*', ...new Set([...(c.data.purchaseTaxes ?? []).map((x) => x.key), ...savedPurchaseTax.map((x) => x.cliniceaTaxKey)].filter((k) => k !== '*'))].map(
+        (key) => savedPurchaseTax.find((x) => x.cliniceaTaxKey === key) ?? { cliniceaTaxKey: key, ratePercent: c.data!.purchaseTaxes?.find((x) => x.key === key)?.rate ?? 5, wafeqTaxRateId: '' },
+      ),
+    });
+  }, [saved, c.data]);
+
+  if (w.error || c.error) return <Alert tone="warn">{t('mapConnectFirst', { error: w.error ?? c.error ?? '' })}</Alert>;
+  if (!m || !w.data) return <div className="muted">{t('mapLoading')}</div>;
+  const L = w.data;
+  const opts = (list: Opt[]) => list.map((o) => ({ value: o.id, label: o.label }));
+  const emirates = EMIRATES.map((value) => ({ value, label: t(`emirate${value}`) }));
+  const expenseAccounts = L.expenseAccounts ?? [];
+  const purchaseRates = L.purchaseTaxRates ?? [];
+  /** Clinicea's own name and rate for a purchase tax key ("name:VAT - 5%"), from the live list or the key itself. */
+  const purchaseTaxInfo = (key: string) => {
+    const live = c.data?.purchaseTaxes?.find((x) => x.key === key);
+    return { name: live?.name ?? key.replace(/^name:/, ''), rate: live?.rate };
+  };
+  /** Rate sent with a purchase tax row: the chosen Wafeq rate, else Clinicea's, else 5. */
+  const purchaseRate = (x: Mappings['purchaseTaxes'][number]) => {
+    const w = purchaseRates.find((r) => r.id === x.wafeqTaxRateId);
+    if (w?.rate !== undefined) return Number(w.rate);
+    if (x.cliniceaTaxKey === '*') return 5;
+    return Number(purchaseTaxInfo(x.cliniceaTaxKey).rate ?? x.ratePercent ?? 5);
+  };
+
+  const save = () =>
+    act.run(async () => {
+      await api(`/api/tenants/${tenantId}/mappings`, {
+        method: 'PUT',
+        body: {
+          clinics: m.clinics.map((x) => ({ cliniceaClinicId: x.cliniceaClinicId, clinicName: x.clinicName, wafeqCostCenterId: x.wafeqCostCenterId || null, wafeqBranchId: x.wafeqBranchId || null, placeOfSupply: x.placeOfSupply || 'DUBAI', enabled: x.enabled })),
+          taxes: m.taxes.filter((x) => x.wafeqTaxRateId).map((x) => ({ cliniceaTaxId: x.cliniceaTaxId, cliniceaName: x.cliniceaName, ratePercent: Number(x.ratePercent), wafeqTaxRateId: x.wafeqTaxRateId })),
+          income: m.income.filter((x) => x.wafeqAccountId).map((x) => ({ itemType: x.itemType || '*', itemCategory: x.itemCategory || '*', wafeqAccountId: x.wafeqAccountId })),
+          paymentModes: m.paymentModes.filter((x) => x.wafeqAccountId).map((x) => ({ paymentMode: x.paymentMode, wafeqAccountId: x.wafeqAccountId })),
+          expenseAccounts: m.expenseAccounts.filter((x) => x.wafeqAccountId).map((x) => ({ accountHead: x.accountHead, wafeqAccountId: x.wafeqAccountId })),
+          purchaseTaxes: m.purchaseTaxes.filter((x) => x.wafeqTaxRateId).map((x) => ({ cliniceaTaxKey: x.cliniceaTaxKey, ratePercent: purchaseRate(x), wafeqTaxRateId: x.wafeqTaxRateId })),
+        },
+      });
+      setOk(true);
+      setTimeout(() => setOk(false), 3000);
+      reload();
+      onSaved();
+    });
+
+  const rateWarn = (tax: Mappings['taxes'][number]) => {
+    const r = L.taxRates.find((x) => x.id === tax.wafeqTaxRateId);
+    return r && r.rate !== undefined && Number(r.rate) !== Number(tax.ratePercent) ? t('mapRateDiffers', { clinicea: tax.ratePercent, wafeq: r.rate }) : null;
+  };
+  const purchaseRateWarn = (x: Mappings['purchaseTaxes'][number]) => {
+    const clinicea = x.cliniceaTaxKey === '*' ? undefined : purchaseTaxInfo(x.cliniceaTaxKey).rate;
+    const r = purchaseRates.find((y) => y.id === x.wafeqTaxRateId);
+    return clinicea !== undefined && r?.rate !== undefined && Number(r.rate) !== Number(clinicea) ? t('mapRateDiffers', { clinicea, wafeq: r.rate }) : null;
+  };
+  const setExpense = (i: number, wafeqAccountId: string) => setM({ ...m, expenseAccounts: m.expenseAccounts.map((y, j) => (j === i ? { ...y, wafeqAccountId } : y)) });
+  const setPurchaseTax = (i: number, wafeqTaxRateId: string) => setM({ ...m, purchaseTaxes: m.purchaseTaxes.map((y, j) => (j === i ? { ...y, wafeqTaxRateId } : y)) });
+
+  return (
+    <div className="stack">
+      <Alert tone="info">{t('mapIntro')}</Alert>
+      <Card title={t('mapClinicsTitle')} pad={false}>
+        <table className="table">
+          <thead>
+            <tr>
+              <th>{t('mapClinicColClinic')}</th>
+              <th>{t('mapClinicColCostCentre')}</th>
+              <th>{t('mapClinicColBranch')}</th>
+              <th>{t('mapClinicColPlace')}</th>
+              <th>{t('mapClinicColSync')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {m.clinics.map((x, i) => (
+              <tr key={x.cliniceaClinicId}>
+                <td>{x.clinicName}</td>
+                <td>
+                  <Select disabled={!editable} value={x.wafeqCostCenterId ?? ''} placeholder={t('choose')} aria-label={t('mapClinicColCostCentre')} options={opts(L.costCenters)} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, wafeqCostCenterId: e.target.value } : y)) })} />
+                </td>
+                <td>
+                  <Select disabled={!editable} value={x.wafeqBranchId ?? ''} placeholder={t('none')} aria-label={t('mapClinicColBranch')} options={opts(L.branches)} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, wafeqBranchId: e.target.value } : y)) })} />
+                </td>
+                <td>
+                  <Select disabled={!editable} value={x.placeOfSupply || 'DUBAI'} aria-label={t('mapClinicColPlace')} options={emirates} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, placeOfSupply: e.target.value } : y)) })} />
+                </td>
+                <td>
+                  <Toggle disabled={!editable} checked={x.enabled} label="" onChange={(v) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, enabled: v } : y)) })} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {!L.costCenters.length && (
+          <div className="card-body">
+            <Alert tone="warn">{withPath(t('mapNoCostCentres'), 'Wafeq › Settings › Cost centers')}</Alert>
+          </div>
+        )}
+      </Card>
+
+      <Card title={t('mapTaxesTitle')} pad={false}>
+        <table className="table">
+          <thead>
+            <tr>
+              <th>{t('mapTaxColClinicea')}</th>
+              <th className="num">{t('mapTaxColRate')}</th>
+              <th>{t('mapTaxColWafeq')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {m.taxes.map((x, i) => (
+              <tr key={x.cliniceaTaxId}>
+                <td>{x.cliniceaName}</td>
+                <td className="num" dir="ltr">{x.ratePercent}%</td>
+                <td>
+                  <Select disabled={!editable} value={x.wafeqTaxRateId} placeholder={t('notMapped')} aria-label={t('mapTaxColWafeq')} options={opts(L.taxRates)} onChange={(e) => setM({ ...m, taxes: m.taxes.map((y, j) => (j === i ? { ...y, wafeqTaxRateId: e.target.value } : y)) })} />
+                  {rateWarn(x) && <div className="field-error">{rateWarn(x)}</div>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+
+      <div className="grid grid-2">
+        <Card title={t('mapIncomeTitle')} actions={editable && <Button size="sm" onClick={() => setM({ ...m, income: [...m.income, { itemType: 'Service', itemCategory: '', wafeqAccountId: '' }] })}>{t('mapAddRule')}</Button>} pad={false}>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>{t('mapIncomeColType')}</th>
+                <th>{t('mapIncomeColCategory')}</th>
+                <th>{t('mapIncomeColAccount')}</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {m.income.map((x, i) => (
+                <tr key={i}>
+                  <td>
+                    <Select disabled={!editable || (x.itemType === '*' && x.itemCategory === '*')} value={x.itemType} aria-label={t('mapIncomeColType')} options={[{ value: '*', label: t('any') }, { value: 'Service', label: t('itemTypeService') }, { value: 'Inventory', label: t('itemTypeInventory') }]} onChange={(e) => setM({ ...m, income: m.income.map((y, j) => (j === i ? { ...y, itemType: e.target.value } : y)) })} />
+                  </td>
+                  <td>
+                    {x.itemType === '*' && x.itemCategory === '*' ? <span className="muted">{t('mapIncomeDefault')}</span> : <Input disabled={!editable} value={x.itemCategory === '*' ? '' : x.itemCategory} placeholder={t('any')} aria-label={t('mapIncomeColCategory')} onChange={(e) => setM({ ...m, income: m.income.map((y, j) => (j === i ? { ...y, itemCategory: e.target.value || '*' } : y)) })} />}
+                  </td>
+                  <td>
+                    <Select disabled={!editable} value={x.wafeqAccountId} placeholder={t('choose')} aria-label={t('mapIncomeColAccount')} options={opts(L.incomeAccounts)} onChange={(e) => setM({ ...m, income: m.income.map((y, j) => (j === i ? { ...y, wafeqAccountId: e.target.value } : y)) })} />
+                  </td>
+                  <td>{editable && !(x.itemType === '*' && x.itemCategory === '*') && <Button size="sm" variant="ghost" aria-label={t('mapRemoveRule')} title={t('mapRemoveRule')} onClick={() => setM({ ...m, income: m.income.filter((_, j) => j !== i) })}>✕</Button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+        <Card title={t('mapPaymentTitle')} actions={editable && <Button size="sm" onClick={() => { const mode = prompt(t('mapAddModePrompt')); if (mode) setM({ ...m, paymentModes: [...m.paymentModes, { paymentMode: mode.trim(), wafeqAccountId: '' }] }); }}>{t('mapAddMode')}</Button>} pad={false}>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>{t('mapPaymentColMode')}</th>
+                <th>{t('mapPaymentColAccount')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {m.paymentModes.map((x, i) => (
+                <tr key={x.paymentMode}>
+                  <td>{x.paymentMode}</td>
+                  <td>
+                    <Select disabled={!editable} value={x.wafeqAccountId} placeholder={t('notMapped')} aria-label={t('mapPaymentColAccount')} options={opts(L.paymentAccounts)} onChange={(e) => setM({ ...m, paymentModes: m.paymentModes.map((y, j) => (j === i ? { ...y, wafeqAccountId: e.target.value } : y)) })} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+      </div>
+
+      <Card title={t('mapPurchasesTitle')} pad={false}>
+        {!syncPurchases && (
+          <div className="card-body">
+            <span className="muted small">{t('mapPurchasesOff')}</span>
+          </div>
+        )}
+        <div className="grid grid-2" style={{ gap: 0 }}>
+          <div>
+            <div className="card-body" style={{ paddingBlockEnd: 8 }}>
+              <h3 className="field-label" style={{ margin: 0 }}>{t('mapExpenseTitle')}</h3>
+            </div>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>{t('mapExpenseColHead')}</th>
+                  <th>{t('mapExpenseColAccount')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {m.expenseAccounts.map((x, i) => {
+                  const head = x.accountHead === '*' ? t('mapExpenseDefault') : x.accountHead;
+                  return (
+                    <tr key={x.accountHead}>
+                      <td>{x.accountHead === '*' ? <span className="muted">{head}</span> : head}</td>
+                      <td>
+                        <select className="input" disabled={!editable} value={x.wafeqAccountId} aria-label={`${t('mapExpenseColAccount')}: ${head}`} onChange={(e) => setExpense(i, e.target.value)}>
+                          <option value="">{t('notMapped')}</option>
+                          {EXPENSE_GROUPS.map(([group, label]) => {
+                            const list = expenseAccounts.filter((a) => a.group === group);
+                            return list.length ? (
+                              <optgroup key={group} label={t(label)}>
+                                {list.map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ) : null;
+                          })}
+                        </select>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            <div className="card-body">
+              <span className="muted small">{t('mapExpenseHint')}</span>
+            </div>
+          </div>
+          <div>
+            <div className="card-body" style={{ paddingBlockEnd: 8 }}>
+              <h3 className="field-label" style={{ margin: 0 }}>{t('mapPurchaseTaxTitle')}</h3>
+            </div>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>{t('mapPurchaseTaxColClinicea')}</th>
+                  <th className="num">{t('mapTaxColRate')}</th>
+                  <th>{t('mapPurchaseTaxColWafeq')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {m.purchaseTaxes.map((x, i) => {
+                  const info = x.cliniceaTaxKey === '*' ? null : purchaseTaxInfo(x.cliniceaTaxKey);
+                  const name = info ? info.name : t('mapPurchaseTaxDefault');
+                  const shownRate = info ? info.rate ?? x.ratePercent : purchaseRates.find((r) => r.id === x.wafeqTaxRateId)?.rate;
+                  const warn = purchaseRateWarn(x);
+                  return (
+                    <tr key={x.cliniceaTaxKey}>
+                      <td>{info ? name : <span className="muted">{name}</span>}</td>
+                      <td className="num" dir="ltr">{shownRate !== undefined ? `${shownRate}%` : '—'}</td>
+                      <td>
+                        <Select disabled={!editable} value={x.wafeqTaxRateId} placeholder={t('notMapped')} aria-label={`${t('mapPurchaseTaxColWafeq')}: ${name}`} options={opts(purchaseRates)} onChange={(e) => setPurchaseTax(i, e.target.value)} />
+                        {warn && <div className="field-error">{warn}</div>}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </Card>
+      {act.error && <Alert tone="bad">{act.error}</Alert>}
+      {okMsg && <Alert tone="good">{t('mapSaved')}</Alert>}
+      {editable && (
+        <div className="row gap">
+          <Button variant="primary" disabled={act.busy} onClick={save}>
+            {act.busy ? t('common.saving') : t('mapSave')}
+          </Button>
+          <span className="muted small">{t('mapSaveHint')}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- settings
+
+function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant: Tenant; ready: Readiness | null; editable: boolean; superAdmin: boolean; onSaved: () => void }) {
+  const t = useT(NS);
+  const s = tenant.settings;
+  const [f, setF] = useState({
+    syncEnabled: s?.syncEnabled ?? false,
+    syncStartDate: s?.syncStartDate?.slice(0, 10) ?? new Date().toISOString().slice(0, 10),
+    finalizeInvoices: s?.finalizeInvoices ?? true,
+    reissueOnEdit: s?.reissueOnEdit ?? false,
+    totalsTolerance: Number(s?.totalsTolerance ?? 0.01),
+    pollIntervalMinutes: s?.pollIntervalMinutes ?? 60,
+    syncPurchases: s?.syncPurchases ?? false,
+    writeOffAccountId: s?.writeOffAccountId ?? '',
+  });
+  const accounts = useApi<{ expenseAccounts?: { id: string; label: string }[] }>(`/api/tenants/${tenant.id}/lookups/wafeq`);
+  const [d, setD] = useState({ name: tenant.name, legalName: tenant.legalName ?? '', trn: tenant.trn ?? '', contactEmail: tenant.contactEmail ?? '' });
+  const [ok, setOk] = useState<string | null>(null);
+  const [tz, setTz] = useState(tenant.timezone);
+  const [moved, setMoved] = useState<{ document: string; type: string; wafeqDate: string; cliniceaDate: string }[]>([]);
+  const zones = useMemo(() => timezoneOptions(tenant.timezone), [tenant.timezone]);
+  const act = useAction();
+  const saveSync = async () => {
+    if (tz !== tenant.timezone) {
+      const r = await api<{ redated?: { wafeqDatedDifferently: typeof moved } }>(`/api/tenants/${tenant.id}`, { method: 'PATCH', body: { timezone: tz } });
+      setMoved(r.redated?.wafeqDatedDifferently ?? []);
+    }
+    await api(`/api/tenants/${tenant.id}/settings`, { method: 'PUT', body: { ...f, writeOffAccountId: f.writeOffAccountId || null } });
+    done(t('setSyncSaved'));
+  };
+  const done = (m: string) => {
+    setOk(m);
+    setTimeout(() => setOk(null), 3000);
+    onSaved();
+  };
+  const statusAction: Record<string, string> = { ACTIVE: t('statusActivate'), PAUSED: t('statusPause'), DISABLED: t('statusDisable') };
+  const statusDone: Record<string, string> = { ACTIVE: t('statusActivated'), PAUSED: t('statusPaused'), DISABLED: t('statusDisabled') };
+  return (
+    <div className="stack">
+      {act.error && <Alert tone="bad">{act.error}</Alert>}
+      {ok && <Alert tone="good">{ok}</Alert>}
+      {moved.length > 0 && (
+        <Alert tone="warn">
+          {t('setTimezoneMoved', { count: String(moved.length) })}
+          <ul>
+            {moved.map((m) => (
+              <li key={m.type + m.document} dir="ltr">
+                {m.document} ({m.type.toLowerCase().replace('_', ' ')}): {m.wafeqDate} → {m.cliniceaDate}
+              </li>
+            ))}
+          </ul>
+        </Alert>
+      )}
+      <Card title={t('setSyncTitle')}>
+        <div className="stack">
+          <Toggle disabled={!editable || (!ready?.ready && !f.syncEnabled)} checked={f.syncEnabled} onChange={(v) => setF({ ...f, syncEnabled: v })} label={<b>{t('setSyncToggle')}</b>} />
+          {!ready?.ready && <span className="muted small">{t('setSyncNotReady')}</span>}
+          <div className="grid grid-3">
+            <Field label={t('setStartDate')} hint={t('setStartDateHint')}>
+              <Input type="date" disabled={!editable} value={f.syncStartDate} onChange={(e) => setF({ ...f, syncStartDate: e.target.value })} />
+            </Field>
+            <Field label={t('setPollInterval')} hint={t('setPollIntervalHint')}>
+              <Input type="number" min={15} max={1440} disabled={!editable} value={f.pollIntervalMinutes} onChange={(e) => setF({ ...f, pollIntervalMinutes: Number(e.target.value) })} />
+            </Field>
+            <Field label={t('setTolerance')} hint={t('setToleranceHint')}>
+              <Input type="number" step="0.01" min={0} max={1} disabled={!editable} value={f.totalsTolerance} onChange={(e) => setF({ ...f, totalsTolerance: Number(e.target.value) })} />
+            </Field>
+          </div>
+          <Toggle disabled={!editable} checked={f.finalizeInvoices} onChange={(v) => setF({ ...f, finalizeInvoices: v })} label={t('setFinalize')} />
+          <Toggle disabled={!editable} checked={f.reissueOnEdit} onChange={(v) => setF({ ...f, reissueOnEdit: v })} label={t('setReissue')} />
+          <div className="field">
+            <Toggle disabled={!editable} checked={f.syncPurchases} onChange={(v) => setF({ ...f, syncPurchases: v })} label={t('setPurchases')} />
+            <span className="field-hint">{t('setPurchasesHint')}</span>
+          </div>
+          <div className="grid grid-2">
+            <Field label={t('setTimezone')} hint={t('setTimezoneHint')}>
+              <Select disabled={!editable} dir="ltr" value={tz} onChange={(e) => setTz(e.target.value)} options={zones} />
+            </Field>
+            <Field label={t('setWriteOff')} hint={t('setWriteOffHint')}>
+              <Select
+                disabled={!editable}
+                value={f.writeOffAccountId}
+                onChange={(e) => setF({ ...f, writeOffAccountId: e.target.value })}
+                placeholder={t('setWriteOffNone')}
+                options={(accounts.data?.expenseAccounts ?? []).map((a) => ({ value: a.id, label: a.label }))}
+              />
+            </Field>
+          </div>
+          {editable && (
+            <div>
+              <Button variant="primary" disabled={act.busy} onClick={() => act.run(saveSync)}>
+                {t('setSyncSave')}
+              </Button>
+            </div>
+          )}
+        </div>
+      </Card>
+      <Card title={t('detailsTitle')}>
+        <div className="stack">
+          <div className="grid grid-2">
+            <Field label={t('detailsName')}>
+              <Input disabled={!editable} value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} />
+            </Field>
+            <Field label={t('detailsLegalName')}>
+              <Input disabled={!editable} value={d.legalName} onChange={(e) => setD({ ...d, legalName: e.target.value })} />
+            </Field>
+            <Field label={t('detailsTrn')}>
+              <Input disabled={!editable} dir="ltr" inputMode="numeric" value={d.trn} maxLength={15} onChange={(e) => setD({ ...d, trn: e.target.value.replace(/\D/g, '') })} />
+            </Field>
+            <Field label={t('detailsContact')}>
+              <Input disabled={!editable} dir="ltr" type="email" value={d.contactEmail} onChange={(e) => setD({ ...d, contactEmail: e.target.value })} />
+            </Field>
+          </div>
+          {editable && (
+            <div>
+              <Button disabled={act.busy} onClick={() => act.run(async () => (await api(`/api/tenants/${tenant.id}`, { method: 'PATCH', body: { ...d, contactEmail: d.contactEmail || undefined, legalName: d.legalName || undefined } }), done(t('detailsSaved'))))}>
+                {t('detailsSave')}
+              </Button>
+            </div>
+          )}
+        </div>
+      </Card>
+      {superAdmin && (
+        <Card title={t('statusTitle')}>
+          <div className="row gap wrap">
+            <span>
+              {t('statusCurrently')} <Badge status={tenant.status} />
+            </span>
+            <span className="spacer" />
+            {['ACTIVE', 'PAUSED', 'DISABLED'].filter((x) => x !== tenant.status).map((x) => (
+              <Button key={x} variant={x === 'DISABLED' ? 'danger' : 'secondary'} disabled={act.busy} onClick={() => {
+                if (x === 'DISABLED' && !confirm(t('statusConfirmDisable'))) return;
+                act.run(async () => (await api(`/api/tenants/${tenant.id}/status`, { method: 'POST', body: { status: x } }), done(statusDone[x])));
+              }}>
+                {statusAction[x]}
+              </Button>
+            ))}
+          </div>
+          <p className="muted small">{t('statusHint')}</p>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- users
+
+function Users({ tenantId, editable }: { tenantId: string; editable: boolean }) {
+  const t = useT(NS);
+  const { data, reload } = useApi<{ userId: string; email: string; name: string; role: string; isActive: boolean; lastLoginAt: string | null }[]>(`/api/tenants/${tenantId}/members`);
+  const [f, setF] = useState({ email: '', name: '', password: '', role: 'SUPPORT' });
+  const act = useAction();
+  return (
+    <div className="stack">
+      <Card title={t('usersTitle')} pad={false}>
+        {!data?.length ? (
+          <Empty title={t('usersEmpty')} />
+        ) : (
+          <table className="table">
+            <thead>
+              <tr>
+                <th>{t('usersColName')}</th>
+                <th>{t('usersColRole')}</th>
+                <th>{t('usersColLastSignIn')}</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {data.map((u) => (
+                <tr key={u.userId}>
+                  <td>
+                    {u.name}
+                    <div className="cell-sub" dir="ltr">{u.email}</div>
+                  </td>
+                  <td>{u.role === 'TENANT_ADMIN' ? t('common.role.tenantAdmin') : t('common.role.support')}</td>
+                  <td className="muted">{timeAgo(u.lastLoginAt)}</td>
+                  <td className="right">
+                    {editable && (
+                      <Button size="sm" variant="danger" onClick={() => confirm(t('usersConfirmRemove', { email: u.email })) && act.run(async () => (await api(`/api/tenants/${tenantId}/members/${u.userId}`, { method: 'DELETE' }), reload()))}>
+                        {t('usersRemove')}
+                      </Button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+      {editable && (
+        <Card title={t('usersAddTitle')}>
+          <div className="stack">
+            {act.error && <Alert tone="bad">{act.error}</Alert>}
+            <div className="grid grid-2">
+              <Field label={t('usersEmail')}>
+                <Input type="email" dir="ltr" value={f.email} onChange={(e) => setF({ ...f, email: e.target.value })} />
+              </Field>
+              <Field label={t('usersRole')} hint={t('usersRoleHint')}>
+                <Select value={f.role} options={[{ value: 'SUPPORT', label: t('common.role.support') }, { value: 'TENANT_ADMIN', label: t('common.role.tenantAdmin') }]} onChange={(e) => setF({ ...f, role: e.target.value })} />
+              </Field>
+              <Field label={t('usersName')} hint={t('usersNameHint')}>
+                <Input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
+              </Field>
+              <Field label={t('usersPassword')} hint={t('usersPasswordHint')}>
+                <Input type="password" dir="ltr" autoComplete="new-password" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} />
+              </Field>
+            </div>
+            <div>
+              <Button variant="primary" disabled={act.busy || !f.email} onClick={() => act.run(async () => {
+                await api(`/api/tenants/${tenantId}/members`, { method: 'POST', body: { email: f.email, role: f.role, name: f.name || undefined, password: f.password || undefined } });
+                setF({ email: '', name: '', password: '', role: 'SUPPORT' });
+                reload();
+              })}>
+                {t('usersAdd')}
+              </Button>
+            </div>
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- tools
+
+function Tools({ tenantId }: { tenantId: string }) {
+  const t = useT(NS);
+  const [billId, setBillId] = useState('');
+  const [out, setOut] = useState<string | null>(null);
+  const act = useAction();
+  return (
+    <div className="grid grid-2">
+      <Card title={t('toolsPollTitle')}>
+        <div className="stack">
+          <p className="muted" style={{ margin: 0 }}>
+            {t('toolsPollIntro')}
+          </p>
+          <div>
+            <Button disabled={act.busy} onClick={() => act.run(async () => {
+              const r = await api<{ bills: number; deleted: number; payments: number; vouchers?: number; queued: number }>(`/api/tenants/${tenantId}/sync/poll-now`, { method: 'POST' });
+              setOut(t('toolsPollResult', { bills: r.bills, deleted: r.deleted, payments: r.payments, vouchers: r.vouchers ?? 0, queued: r.queued }));
+            })}>
+              {t('toolsPollNow')}
+            </Button>
+          </div>
+        </div>
+      </Card>
+      <Card title={t('toolsResyncTitle')}>
+        <div className="stack">
+          <Field label={t('toolsBillId')} hint={t('toolsBillIdHint')}>
+            <Input dir="ltr" value={billId} onChange={(e) => setBillId(e.target.value.trim())} />
+          </Field>
+          <div>
+            <Button disabled={act.busy || !billId} onClick={() => act.run(async () => {
+              const r = await api<{ jobId: string; created: boolean }>(`/api/tenants/${tenantId}/sync/bill/${encodeURIComponent(billId)}`, { method: 'POST' });
+              setOut(r.created ? t('toolsQueued') : t('toolsAlreadyQueued'));
+            })}>
+              {t('toolsQueueSync')}
+            </Button>
+          </div>
+        </div>
+      </Card>
+      {act.error && <Alert tone="bad">{act.error}</Alert>}
+      {out && <Alert tone="good">{out} <Link to={`/monitor?tenantId=${tenantId}`}>{t('toolsSeeMonitor')}</Link></Alert>}
+    </div>
+  );
+}
+
+/** Every IANA timezone with its current UTC offset, e.g. "Asia/Kolkata (GMT+05:30)". */
+function timezoneOptions(current: string) {
+  const names: string[] = (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.('timeZone') ?? [];
+  const all = names.includes(current) ? names : [current, ...names];
+  const offset = (tz: string) => {
+    try {
+      return new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'longOffset' }).formatToParts(new Date()).find((p) => p.type === 'timeZoneName')?.value ?? '';
+    } catch {
+      return '';
+    }
+  };
+  return all.map((tz) => ({ value: tz, label: `${tz} (${offset(tz)})` }));
+}

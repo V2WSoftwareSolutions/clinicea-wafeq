@@ -1,0 +1,21 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import cookieParser from 'cookie-parser';
+import express from 'express';
+import helmet from 'helmet';
+import { env } from './common/env';
+import { AllExceptionsFilter, requestContext } from './common/request-context';
+
+/** Shared by main.ts and the e2e tests. */
+export function configureApp(app: INestApplication) {
+  app.use(requestContext); // first, so every later log line carries the request ID
+  app.use(helmet());
+  app.use(cookieParser());
+  app.use(express.json({ limit: '256kb' }));
+  app.use(express.urlencoded({ extended: false, limit: '256kb' }));
+  app.enableCors({ origin: env().WEB_ORIGIN.split(','), credentials: true });
+  app.useGlobalFilters(new AllExceptionsFilter(app.getHttpAdapter()));
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+  app.enableShutdownHooks();
+  (app.getHttpAdapter().getInstance() as express.Express).set('trust proxy', env().TRUST_PROXY_HOPS);
+  return app;
+}

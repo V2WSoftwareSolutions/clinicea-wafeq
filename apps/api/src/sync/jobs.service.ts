@@ -1,0 +1,347 @@
+import { withLogContext } from '../common/logger';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Actor, AuditService } from '../audit/audit.service';
+import { env } from '../common/env';
+import { asSyncError, DependencyError, SyncError } from '../common/errors';
+import { toFils } from '../common/money';
+import { PrismaService, SyncJob } from '../common/prisma.service';
+import { RedisService } from '../common/redis.service';
+import { redact } from '../common/redact';
+import { ConnectionsService } from '../integrations/connections.service';
+import { QueueService } from './queue.service';
+import { SyncContext } from './sync-context';
+import { PurchaseEngine } from './purchase-engine.service';
+import { SyncEngine } from './sync-engine.service';
+
+type Entity = 'BILL' | 'PAYMENT' | 'DELETED_BILL' | 'VOUCHER';
+type Trigger = 'WEBHOOK' | 'POLL' | 'MANUAL' | 'DEPENDENCY';
+
+const MAX_DEPENDENCY_WAITS = 3;
+
+@Injectable()
+export class JobsService {
+  private readonly log = new Logger('Jobs');
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly queue: QueueService,
+    private readonly engine: SyncEngine,
+    private readonly purchases: PurchaseEngine,
+    private readonly connections: ConnectionsService,
+    private readonly redis: RedisService,
+    private readonly audit: AuditService,
+  ) {}
+
+  /**
+   * One live job per Clinicea record (unique activeLock). A second trigger while a job is live
+   * marks it to run once more after it finishes, instead of creating a duplicate.
+   */
+  async enqueue(tenantId: string, entity: Entity, cliniceaId: string, trigger: Trigger, opts: { reference?: string; context?: Record<string, unknown> } = {}): Promise<{ job: SyncJob; created: boolean }> {
+    try {
+      const job = await this.prisma.syncJob.create({
+        data: { tenantId, entity, cliniceaId, trigger, reference: opts.reference, context: (opts.context ?? {}) as object },
+      });
+      await this.wake(job.id, tenantId, job.nextRunAt);
+      return { job, created: true };
+    } catch (e) {
+      if (!String((e as Error).message).match(/Unique constraint|P2002|Duplicate entry/i)) throw e;
+      const live = await this.prisma.syncJob.findFirst({ where: { tenantId, entity, cliniceaId, activeLock: '1' } });
+      if (!live) return this.enqueue(tenantId, entity, cliniceaId, trigger, opts);
+      const merged = { ...((live.context as object) ?? {}), ...(opts.context ?? {}) } as object;
+      await this.prisma.syncJob.update({ where: { id: live.id }, data: { rerun: live.status === 'RUNNING' ? true : live.rerun, context: merged } });
+      return { job: live, created: false };
+    }
+  }
+
+  /** Called by the BullMQ worker. Every log line inside carries the job's IDs. */
+  async process(syncJobId: string): Promise<void> {
+    const job = await this.loadJob(syncJobId);
+    if (!job || job.status !== 'PENDING') return;
+    return withLogContext({ jobId: job.id, tenantId: job.tenantId, entity: job.entity, cliniceaId: job.cliniceaId, reference: job.reference ?? undefined, attempt: job.attempts + 1 }, () => this.processJob(job));
+  }
+
+  private async processJob(job: NonNullable<Awaited<ReturnType<JobsService['loadJob']>>>): Promise<void> {
+    if (job.nextRunAt.getTime() > Date.now() + 1000) {
+      await this.wake(job.id, job.tenantId, job.nextRunAt, 'early');
+      return;
+    }
+
+    const tenant = job.tenant;
+    if (tenant.status !== 'ACTIVE' || !tenant.settings?.syncEnabled) {
+      return this.defer(job.id, job.tenantId, job.attempts, 15 * 60_000, 'TENANT_PAUSED', 'Tenant is paused or sync is switched off');
+    }
+    const paused = await this.redis.client.pttl(`circuit:${job.tenantId}`);
+    if (paused > 0) return this.defer(job.id, job.tenantId, job.attempts, paused, 'CIRCUIT_OPEN', 'Paused after repeated failures; resumes automatically');
+    const conns = await this.prisma.$transaction([
+      this.prisma.cliniceaConnection.findUnique({ where: { tenantId: job.tenantId } }),
+      this.prisma.wafeqConnection.findUnique({ where: { tenantId: job.tenantId } }),
+    ]);
+    if (conns.some((c) => !c || c.status !== 'CONNECTED')) {
+      return this.defer(job.id, job.tenantId, job.attempts, 15 * 60_000, 'CONNECTION_ERROR', 'A connection needs attention (test it on the tenant page)');
+    }
+
+    const claimed = await this.prisma.syncJob.updateMany({ where: { id: job.id, status: 'PENDING' }, data: { status: 'RUNNING', attempts: { increment: 1 } } });
+    if (claimed.count === 0) return;
+
+    const started = Date.now();
+    const ctx: Pick<SyncContext, 'steps' | 'warnings'> & Partial<SyncContext> = { steps: [], warnings: [] };
+    try {
+      Object.assign(ctx, await this.buildContext(job.tenantId, (job.context as Record<string, unknown>) ?? {}));
+      const outcome =
+        job.entity === 'BILL'
+          ? await this.engine.runBill(ctx as SyncContext, job.cliniceaId)
+          : job.entity === 'VOUCHER'
+            ? await this.purchases.runVoucher(ctx as SyncContext, job.cliniceaId)
+          : job.entity === 'DELETED_BILL'
+            ? await this.engine.runDeletedBill(ctx as SyncContext, job.cliniceaId, null)
+            : await this.engine.runPayment(ctx as SyncContext, job.cliniceaId);
+
+      await this.prisma.syncAttempt.create({ data: { jobId: job.id, outcome: outcome.status, durationMs: Date.now() - started, steps: redact(ctx.steps) as object } });
+      const after = await this.prisma.syncJob.update({
+        where: { id: job.id },
+        data: {
+          status: outcome.status,
+          activeLock: null,
+          finishedAt: new Date(),
+          reference: outcome.reference ?? job.reference,
+          wafeqRef: outcome.wafeqRef,
+          result: { summary: outcome.summary },
+          warnings: ctx.warnings.length ? ctx.warnings : undefined,
+          errorClass: null,
+          errorCode: null,
+          lastError: null,
+        },
+      });
+      this.log.log({ msg: `${job.entity} ${job.reference ?? job.cliniceaId}: ${outcome.status}`, outcome: outcome.status, wafeqRef: outcome.wafeqRef, durationMs: Date.now() - started, warnings: ctx.warnings.length || undefined });
+      await this.redis.client.del(`failures:${job.tenantId}`);
+      await this.releaseDependents(job.tenantId, job.entity, job.cliniceaId);
+      if (after.rerun) await this.enqueue(job.tenantId, job.entity, job.cliniceaId, 'DEPENDENCY', { reference: job.reference ?? undefined, context: job.context as Record<string, unknown> });
+    } catch (raw) {
+      const err = asSyncError(raw);
+      const lastStep = ctx.steps[ctx.steps.length - 1]?.action;
+      const fields = { msg: `${job.entity} ${job.reference ?? job.cliniceaId} failed: ${err.code}`, errorClass: err.errorClass, errorCode: err.code, error: err.message, lastStep, durationMs: Date.now() - started };
+      if (err.code === 'UNEXPECTED') this.log.error({ ...fields, err: raw instanceof Error ? raw : undefined }); // a bug: full stack
+      else if (err.retryable || err.errorClass === 'DEPENDENCY') this.log.warn(fields);
+      else this.log.error(fields);
+      await this.prisma.syncAttempt.create({
+        data: {
+          jobId: job.id,
+          outcome: err.errorClass,
+          durationMs: Date.now() - started,
+          steps: redact(ctx.steps) as object,
+          error: redact(`${err.code}: ${err.message}${err.code === 'UNEXPECTED' && raw instanceof Error && raw.stack ? '\n' + raw.stack.split('\n').slice(1, 12).join('\n') : ''}`),
+        },
+      });
+      await this.onError(job.id, job.tenantId, job.attempts + 1, job.maxAttempts, (job.context as Record<string, unknown>) ?? {}, err, ctx.warnings);
+    }
+  }
+
+  private async onError(jobId: string, tenantId: string, attempt: number, maxAttempts: number, context: Record<string, unknown>, err: SyncError, warnings: string[]) {
+    const base = { errorClass: err.errorClass, errorCode: err.code, lastError: err.message, warnings: warnings.length ? warnings : undefined, result: err.details ? ({ details: redact(err.details) } as object) : undefined };
+
+    if (err instanceof DependencyError) {
+      const waits = Number(context.dependencyWaits ?? 0) + 1;
+      if (waits > MAX_DEPENDENCY_WAITS) {
+        await this.finish(jobId, 'FAILED', { ...base, errorClass: 'BUSINESS', lastError: `${err.message}, and it still isn't there after ${MAX_DEPENDENCY_WAITS} tries` });
+        return;
+      }
+      const dep = err.dependency;
+      await this.prisma.syncJob.update({
+        where: { id: jobId },
+        data: { ...base, status: 'WAITING_DEPENDENCY', dependsOn: `${dep.entity}:${dep.cliniceaId}`, attempts: { decrement: 1 }, context: { ...context, dependencyWaits: waits } as object },
+      });
+      const r = await this.enqueue(tenantId, dep.entity, dep.cliniceaId, 'DEPENDENCY');
+      if (!r.created && ['SUCCEEDED', 'SKIPPED'].includes(r.job.status)) await this.releaseDependents(tenantId, dep.entity, dep.cliniceaId);
+      return;
+    }
+    if (err.errorClass === 'RATE_LIMITED') {
+      const at = new Date(Date.now() + (err.retryAfterMs ?? 60_000));
+      await this.prisma.syncJob.update({ where: { id: jobId }, data: { ...base, status: 'PENDING', attempts: { decrement: 1 }, nextRunAt: at } });
+      await this.wake(jobId, tenantId, at);
+      return;
+    }
+    if (err.errorClass === 'AUTH') {
+      const vendor = err.code.startsWith('WAFEQ') ? 'wafeq' : 'clinicea';
+      const data = { status: 'ERROR' as const, lastError: err.message };
+      if (vendor === 'wafeq') await this.prisma.wafeqConnection.updateMany({ where: { tenantId }, data });
+      else await this.prisma.cliniceaConnection.updateMany({ where: { tenantId }, data });
+      await this.audit.record('connection.auth_failed', { tenantId, details: { vendor, error: err.message } });
+      // Auto-resumes once the connection is fixed and re-tested.
+      const at = new Date(Date.now() + 15 * 60_000);
+      await this.prisma.syncJob.update({ where: { id: jobId }, data: { ...base, status: 'PENDING', nextRunAt: at } });
+      await this.wake(jobId, tenantId, at);
+      return;
+    }
+    if (err.errorClass === 'TRANSIENT') {
+      await this.tripCircuit(tenantId);
+      if (attempt >= maxAttempts) {
+        await this.finish(jobId, 'DEAD', base);
+        return;
+      }
+      const schedule = env().RETRY_BACKOFF_SECONDS.split(',').map(Number);
+      const baseMs = (schedule[Math.min(attempt - 1, schedule.length - 1)] ?? 60) * 1000;
+      const delay = Math.round(baseMs * (0.8 + Math.random() * 0.4));
+      const at = new Date(Date.now() + delay);
+      await this.prisma.syncJob.update({ where: { id: jobId }, data: { ...base, status: 'PENDING', nextRunAt: at } });
+      await this.wake(jobId, tenantId, at);
+      return;
+    }
+    // CONFIGURATION, VALIDATION, BUSINESS: a person has to act. Never dropped: visible in the monitor.
+    await this.finish(jobId, 'FAILED', base);
+  }
+
+  private loadJob(id: string) {
+    return this.prisma.syncJob.findUnique({ where: { id }, include: { tenant: { include: { settings: true } } } });
+  }
+
+  private async finish(jobId: string, status: 'FAILED' | 'DEAD', data: Record<string, unknown>) {
+    // Needs a person: logged at error level so log-based alerts can fire on it.
+    this.log.error({ msg: `Job ${status}: ${String(data.errorCode ?? '')} ${String(data.lastError ?? '')}`.trim(), status, errorClass: data.errorClass, errorCode: data.errorCode });
+    await this.prisma.syncJob.update({ where: { id: jobId }, data: { ...data, status, activeLock: null, finishedAt: new Date() } });
+  }
+
+  private async defer(jobId: string, tenantId: string, _attempt: number, delayMs: number, code: string, message: string) {
+    const at = new Date(Date.now() + delayMs);
+    await this.prisma.syncJob.update({ where: { id: jobId }, data: { nextRunAt: at, errorCode: code, lastError: message } });
+    await this.wake(jobId, tenantId, at);
+  }
+
+  /**
+   * Puts a wake-up on the queue. If Redis is unreachable the job row is still PENDING in MySQL,
+   * and the sweeper re-queues it when Redis is back, so callers (e.g. the webhook receiver) don't fail.
+   */
+  private async wake(jobId: string, tenantId: string, at: Date, tag = '') {
+    try {
+      await this.queue.enqueue(jobId, tenantId, at, tag);
+    } catch (e) {
+      this.log.warn(`Queue unavailable, job ${jobId} left for the sweeper: ${(e as Error).message}`);
+    }
+  }
+
+  /** CIRCUIT_THRESHOLD consecutive transient failures pause that tenant (only) for a while. */
+  private async tripCircuit(tenantId: string) {
+    const n = await this.redis.client.incr(`failures:${tenantId}`);
+    await this.redis.client.pexpire(`failures:${tenantId}`, 30 * 60_000);
+    if (n >= env().CIRCUIT_THRESHOLD) {
+      const pauseMs = env().CIRCUIT_PAUSE_MINUTES * 60_000;
+      await this.redis.client.set(`circuit:${tenantId}`, '1', 'PX', pauseMs);
+      await this.redis.client.del(`failures:${tenantId}`);
+      this.log.warn(`Circuit opened for tenant ${tenantId}`);
+      await this.audit.record('sync.circuit_opened', { tenantId, details: { pauseMinutes: env().CIRCUIT_PAUSE_MINUTES } });
+    }
+  }
+
+  private async releaseDependents(tenantId: string, entity: Entity, cliniceaId: string) {
+    const waiting = await this.prisma.syncJob.findMany({ where: { tenantId, status: 'WAITING_DEPENDENCY', dependsOn: `${entity === 'DELETED_BILL' ? 'BILL' : entity}:${cliniceaId}` } });
+    for (const w of waiting) {
+      const at = new Date();
+      await this.prisma.syncJob.update({ where: { id: w.id }, data: { status: 'PENDING', nextRunAt: at } });
+      await this.wake(w.id, tenantId, at);
+    }
+    // Dependents that gave up waiting (FAILED after too many waits) run again now that their bill is in Wafeq.
+    const gaveUp = await this.prisma.syncJob.findMany({ where: { tenantId, status: 'FAILED', dependsOn: `${entity === 'DELETED_BILL' ? 'BILL' : entity}:${cliniceaId}` }, take: 100 });
+    for (const w of gaveUp) {
+      const live = await this.prisma.syncJob.findFirst({ where: { tenantId, entity: w.entity, cliniceaId: w.cliniceaId, activeLock: '1', NOT: { id: w.id } } });
+      if (live) continue;
+      const at = new Date();
+      await this.prisma.syncJob.update({
+        where: { id: w.id },
+        data: { status: 'PENDING', activeLock: '1', attempts: 0, nextRunAt: at, finishedAt: null, trigger: 'DEPENDENCY', context: { ...((w.context as object) ?? {}), dependencyWaits: 0 } },
+      });
+      await this.wake(w.id, tenantId, at);
+    }
+  }
+
+  async buildContext(tenantId: string, hints: Record<string, unknown>): Promise<SyncContext> {
+    const [tenant, clinics, taxes, income, paymentModes, expenseAccounts, purchaseTaxes] = await Promise.all([
+      this.prisma.tenant.findUniqueOrThrow({ where: { id: tenantId }, include: { settings: true } }),
+      this.prisma.clinicMapping.findMany({ where: { tenantId } }),
+      this.prisma.taxMapping.findMany({ where: { tenantId } }),
+      this.prisma.incomeAccountMapping.findMany({ where: { tenantId } }),
+      this.prisma.paymentModeMapping.findMany({ where: { tenantId } }),
+      this.prisma.expenseAccountMapping.findMany({ where: { tenantId } }),
+      this.prisma.purchaseTaxMapping.findMany({ where: { tenantId } }),
+    ]);
+    return {
+      tenantId,
+      timezone: tenant.timezone,
+      currency: tenant.currency,
+      settings: {
+        syncStartDate: tenant.settings?.syncStartDate ?? null,
+        finalizeInvoices: tenant.settings?.finalizeInvoices ?? true,
+        reissueOnEdit: tenant.settings?.reissueOnEdit ?? false,
+        toleranceFils: toFils(tenant.settings?.totalsTolerance ?? 0.01),
+        syncPurchases: tenant.settings?.syncPurchases ?? false,
+        writeOffAccountId: tenant.settings?.writeOffAccountId ?? null,
+      },
+      purchases: {
+        expenseAccounts,
+        purchaseTaxes: purchaseTaxes.map((t) => ({ ...t, ratePercent: Number(t.ratePercent) })),
+      },
+      mappings: {
+        clinics,
+        taxes: taxes.map((t) => ({ ...t, ratePercent: Number(t.ratePercent) })),
+        income,
+        paymentModes,
+      },
+      clinicea: await this.connections.clinicea(tenantId),
+      wafeq: await this.connections.wafeq(tenantId),
+      steps: [],
+      warnings: [],
+      hints,
+    };
+  }
+
+  // ------------------------------------------------------------- manual operations
+
+  async retry(tenantIds: string[] | null, jobId: string, actor: Actor) {
+    const job = await this.prisma.syncJob.findUnique({ where: { id: jobId } });
+    if (!job || (tenantIds && !tenantIds.includes(job.tenantId))) throw new NotFoundException('Job not found');
+    // SKIPPED too: a record skipped on purpose (start date, not synced) can be re-run once the reason is fixed.
+    if (!['FAILED', 'DEAD', 'WAITING_DEPENDENCY', 'PENDING', 'SKIPPED'].includes(job.status)) return { ok: false, message: `Job is ${job.status.toLowerCase()}` };
+    const live = await this.prisma.syncJob.findFirst({ where: { tenantId: job.tenantId, entity: job.entity, cliniceaId: job.cliniceaId, activeLock: '1', NOT: { id: job.id } } });
+    if (live) return { ok: false, message: 'Another job for this record is already queued' };
+    const at = new Date();
+    await this.prisma.syncJob.update({
+      where: { id: job.id },
+      data: { status: 'PENDING', activeLock: '1', attempts: 0, nextRunAt: at, finishedAt: null, trigger: 'MANUAL', context: { ...((job.context as object) ?? {}), dependencyWaits: 0 } },
+    });
+    await this.wake(job.id, job.tenantId, at);
+    await this.audit.record('sync.job_retried', { tenantId: job.tenantId, actor, target: job.id, details: { entity: job.entity, cliniceaId: job.cliniceaId } });
+    return { ok: true };
+  }
+
+  async retryMany(tenantIds: string[] | null, filter: { tenantId?: string; status?: string; errorCode?: string }, actor: Actor) {
+    const where: Record<string, unknown> = { status: { in: filter.status ? [filter.status] : ['FAILED', 'DEAD'] } };
+    if (filter.tenantId) where.tenantId = filter.tenantId;
+    if (tenantIds) where.tenantId = filter.tenantId && tenantIds.includes(filter.tenantId) ? filter.tenantId : { in: tenantIds };
+    if (filter.errorCode) where.errorCode = filter.errorCode;
+    const jobs = await this.prisma.syncJob.findMany({ where, take: 500, orderBy: { createdAt: 'asc' } });
+    let ok = 0;
+    for (const j of jobs) if ((await this.retry(tenantIds, j.id, actor)).ok) ok++;
+    return { retried: ok, matched: jobs.length };
+  }
+
+  /** Re-queues jobs whose BullMQ entry was lost (e.g. Redis flushed) and re-checks old dependency waits. */
+  async sweep() {
+    // Safe to run every minute: an entry that is still queued has the same ID and is ignored.
+    const stale = await this.prisma.syncJob.findMany({ where: { status: 'PENDING', nextRunAt: { lt: new Date(Date.now() - 2 * 60_000) } }, take: 500, orderBy: { nextRunAt: 'asc' } });
+    for (const j of stale) await this.wake(j.id, j.tenantId, j.nextRunAt);
+    if (stale.length) this.log.warn({ msg: `Sweeper re-queued ${stale.length} overdue jobs (queue lost them or Redis was down)`, count: stale.length });
+    const waiting = await this.prisma.syncJob.findMany({ where: { status: 'WAITING_DEPENDENCY', updatedAt: { lt: new Date(Date.now() - 15 * 60_000) } }, take: 200 });
+    for (const w of waiting) {
+      const at = new Date();
+      await this.prisma.syncJob.update({ where: { id: w.id }, data: { status: 'PENDING', nextRunAt: at } });
+      await this.wake(w.id, w.tenantId, at);
+    }
+    // RUNNING for over 10 minutes means a worker died mid-job; the job is safe to run again.
+    const stuck = await this.prisma.syncJob.findMany({ where: { status: 'RUNNING', updatedAt: { lt: new Date(Date.now() - 10 * 60_000) } }, take: 100 });
+    for (const s of stuck) {
+      const at = new Date();
+      await this.prisma.syncJob.update({ where: { id: s.id }, data: { status: 'PENDING', nextRunAt: at, lastError: 'Worker stopped during the job; re-queued' } });
+      await this.wake(s.id, s.tenantId, at);
+    }
+    if (stuck.length) this.log.warn({ msg: `Recovered ${stuck.length} jobs left RUNNING by a stopped worker`, count: stuck.length });
+    return { requeued: stale.length, released: waiting.length, recovered: stuck.length };
+  }
+}

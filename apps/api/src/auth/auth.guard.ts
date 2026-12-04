@@ -1,0 +1,69 @@
+import { addLogContext } from '../common/logger';
+import { CanActivate, ExecutionContext, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { JwtService } from '@nestjs/jwt';
+import { PrismaService } from '../common/prisma.service';
+import { AuthedRequest, can, IS_PUBLIC, Permission, PERMISSION } from './auth.types';
+
+/**
+ * Global guard: validates the access token, loads the user and memberships fresh from the
+ * database (so a removed membership takes effect immediately), then checks the tenant permission.
+ * A tenant the user can't see answers 404, not 403, so tenant IDs can't be probed.
+ */
+@Injectable()
+export class AuthGuard implements CanActivate {
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly jwt: JwtService,
+    private readonly prisma: PrismaService,
+  ) {}
+
+  async canActivate(ctx: ExecutionContext): Promise<boolean> {
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC, [ctx.getHandler(), ctx.getClass()]);
+    if (isPublic) return true;
+
+    const req = ctx.switchToHttp().getRequest<AuthedRequest>();
+    const header = req.headers.authorization ?? '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : undefined;
+    if (!token) throw new UnauthorizedException('Missing access token');
+
+    let payload: { sub: string };
+    try {
+      payload = await this.jwt.verifyAsync(token);
+    } catch {
+      throw new UnauthorizedException('Invalid or expired access token');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+      include: { memberships: { select: { tenantId: true, role: true } } },
+    });
+    if (!user || !user.isActive) throw new UnauthorizedException('User is not active');
+    addLogContext({ userId: user.id });
+    req.user = {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      isSuperAdmin: user.isSuperAdmin,
+      memberships: user.memberships,
+    };
+
+    const permission = this.reflector.getAllAndOverride<Permission>(PERMISSION, [ctx.getHandler(), ctx.getClass()]);
+    if (!permission) return true;
+    if (permission === 'superadmin') {
+      if (!req.user.isSuperAdmin) throw new ForbiddenException('Super Admin only');
+      return true;
+    }
+    const tenantId = (req.params?.tenantId as string | undefined) ?? (req.query?.tenantId as string | undefined);
+    if (!tenantId) {
+      // Cross-tenant listing endpoints filter by accessible tenants themselves.
+      if (permission === 'configure' && !req.user.isSuperAdmin && !req.user.memberships.some((m) => m.role === 'TENANT_ADMIN')) {
+        throw new ForbiddenException();
+      }
+      return true;
+    }
+    if (!can(req.user, tenantId, 'view')) throw new NotFoundException('Tenant not found');
+    if (!can(req.user, tenantId, permission)) throw new ForbiddenException('Your role does not allow this action');
+    return true;
+  }
+}

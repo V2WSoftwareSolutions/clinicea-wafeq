@@ -1,0 +1,170 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { PrismaService } from '../common/prisma.service';
+import type { CliniceaBill, CliniceaPayment, CliniceaVoucher } from '../integrations/clinicea.types';
+import { CLINICEA_PAGE_SIZE } from '../integrations/clinicea.client';
+import { ConnectionsService } from '../integrations/connections.service';
+import { billFinancialHash, classifyPayment, paymentHash } from './classify';
+import { JobsService } from './jobs.service';
+import { voucherHash } from './purchases';
+
+const OVERLAP_MS = 2 * 60_000;
+/** Pages read per feed per run; a longer catch-up continues on the next run from the saved page. */
+const PAGES_PER_RUN = 20;
+const PAGE_SIZE = CLINICEA_PAGE_SIZE;
+
+function parseClinicea(d: string | undefined): Date | null {
+  if (!d) return null;
+  const t = new Date(d + (/[zZ]|[+-]\d\d:?\d\d$/.test(d) ? '' : 'Z'));
+  return Number.isNaN(t.getTime()) ? null : t;
+}
+
+/**
+ * Fallback polling of Clinicea (same one-way direction as webhooks): finds bills, deleted bills
+ * and payments changed since the tenant's bookmark and queues jobs only for records whose
+ * financial content differs from what was last synced.
+ *
+ * Each feed is resumable: progress (window, next page, newest change seen) is saved after every
+ * page, and the committed bookmark only moves once the whole window has been read. A run that
+ * runs out of Clinicea budget therefore continues where it stopped, instead of spending the
+ * budget on the same pages again.
+ */
+@Injectable()
+export class PollingService {
+  private readonly log = new Logger('Polling');
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly connections: ConnectionsService,
+    private readonly jobs: JobsService,
+  ) {}
+
+  async dueTenants(): Promise<string[]> {
+    const tenants = await this.prisma.tenant.findMany({
+      where: { status: 'ACTIVE', settings: { syncEnabled: true }, clinicea: { status: 'CONNECTED' }, wafeq: { status: 'CONNECTED' } },
+      include: { settings: true, cursors: true },
+    });
+    const now = Date.now();
+    return tenants
+      .filter((t) => {
+        const c = t.cursors.find((x) => x.feed === 'bills');
+        if (c?.pendingSince) return true; // an unfinished catch-up continues at every tick
+        const interval = (t.settings?.pollIntervalMinutes ?? 60) * 60_000;
+        return !c || now - c.updatedAt.getTime() >= interval;
+      })
+      .map((t) => t.id);
+  }
+
+  async pollTenant(tenantId: string) {
+    const tenant = await this.prisma.tenant.findUniqueOrThrow({ where: { id: tenantId }, include: { settings: true } });
+    const start = tenant.settings?.syncStartDate ?? new Date(Date.now() - 86400_000);
+    const client = await this.connections.clinicea(tenantId);
+    const result = { bills: 0, deleted: 0, payments: 0, vouchers: 0, queued: 0, complete: true };
+
+    const billsDone = await this.feed<CliniceaBill>(tenantId, 'bills', start, (since, page) => client.getBillChanges(since, page), async (b) => {
+      result.bills++;
+      if (await this.changed(tenantId, 'BILL', b.ID, billFinancialHash(b), b.BillStatus, b.IsDeleted)) {
+        await this.jobs.enqueue(tenantId, 'BILL', b.ID, 'POLL', { reference: b.InvoiceNo });
+        result.queued++;
+      }
+      return parseClinicea(b.ModifiedDatetime);
+    });
+
+    const deletedDone = await this.feed<CliniceaBill>(tenantId, 'deletedBills', start, (since, page) => client.getDeletedBills(since, page), async (b) => {
+      result.deleted++;
+      const link = await this.prisma.externalLink.findUnique({ where: { tenantId_entityType_cliniceaId: { tenantId, entityType: 'INVOICE', cliniceaId: b.ID } } });
+      if (link && link.wafeqStatus !== 'DELETED') {
+        await this.jobs.enqueue(tenantId, 'DELETED_BILL', b.ID, 'POLL', { reference: b.InvoiceNo });
+        result.queued++;
+      }
+      return parseClinicea(b.ModifiedDatetime);
+    }, null); // v1 endpoint takes no page size
+
+    const paymentsDone = await this.feed<CliniceaPayment>(tenantId, 'payments', start, (since, page) => client.getPaymentChanges(since, page), async (p) => {
+      result.payments++;
+      const voided = classifyPayment(p) === 'VOID';
+      if (await this.changed(tenantId, 'PAYMENT', p.ID, paymentHash(p), voided ? 'VOID' : '', voided)) {
+        const billIds = [...new Set([...(p.BillPay ?? []).map((a) => a.BillingID), p.PaymentBillID].filter(Boolean))] as string[];
+        await this.jobs.enqueue(tenantId, 'PAYMENT', p.ID, 'POLL', { reference: p.PaymentReceiptNo, context: { billIds, payload: p, untrusted: false } });
+        result.queued++;
+      }
+      return parseClinicea(p.ModifiedDatetime);
+    });
+
+    // Purchase side: expense vouchers, stock received from vendors (bills), returns (debit notes).
+    let vouchersDone = true;
+    if (tenant.settings?.syncPurchases) {
+      vouchersDone = await this.feed<CliniceaVoucher>(tenantId, 'vouchers', start, (since, page) => client.getVoucherChanges(since, page), async (v) => {
+        result.vouchers++;
+        if (await this.voucherChanged(tenantId, v)) {
+          await this.jobs.enqueue(tenantId, 'VOUCHER', v.ID, 'POLL', { reference: `Voucher ${v.InvoiceNo ?? v.ID}`, context: { payload: v } });
+          result.queued++;
+        }
+        return parseClinicea(v.ModifiedDatetime);
+      });
+    }
+
+    result.complete = billsDone && deletedDone && paymentsDone && vouchersDone;
+    this.log.log(`Tenant ${tenantId}: polled ${JSON.stringify(result)}`);
+    return result;
+  }
+
+  /**
+   * Reads one feed page by page, saving progress after each page. Returns true when the window
+   * was read to the end (bookmark committed), false when it stopped at the per-run page limit.
+   * An exception (budget, network) leaves the saved progress for the next run.
+   */
+  private async feed<T>(
+    tenantId: string,
+    feed: string,
+    start: Date,
+    fetchPage: (since: Date, page: number) => Promise<T[]>,
+    handle: (row: T) => Promise<Date | null>,
+    /** Rows per page when we set it; null when the endpoint chooses (then only an empty page means "done"). */
+    pageSize: number | null = PAGE_SIZE,
+  ): Promise<boolean> {
+    const key = { tenantId_feed: { tenantId, feed } };
+    let cur = await this.prisma.syncCursor.findUnique({ where: key });
+    if (!cur) cur = await this.prisma.syncCursor.create({ data: { tenantId, feed, cursor: start } });
+
+    const since = cur.pendingSince ?? new Date(cur.cursor.getTime() - OVERLAP_MS);
+    let page = cur.pendingSince ? cur.resumePage : 1;
+    let maxSeen = cur.pendingMax ?? cur.cursor;
+
+    for (let n = 0; n < PAGES_PER_RUN; n++, page++) {
+      const rows = await fetchPage(since, page);
+      for (const row of rows) {
+        const m = await handle(row);
+        if (m && m > maxSeen) maxSeen = m;
+      }
+      if (pageSize === null ? rows.length === 0 : rows.length < pageSize) {
+        await this.prisma.syncCursor.update({
+          where: key,
+          data: { cursor: maxSeen > cur.cursor ? maxSeen : cur.cursor, pendingSince: null, pendingMax: null, resumePage: 1 },
+        });
+        return true;
+      }
+      await this.prisma.syncCursor.update({ where: key, data: { pendingSince: since, pendingMax: maxSeen, resumePage: page + 1 } });
+    }
+    return false;
+  }
+
+  /** A voucher needs a job if it is new, changed (amount, payment, deletion...) or its last job died. */
+  private async voucherChanged(tenantId: string, v: CliniceaVoucher) {
+    const snap = await this.prisma.sourceSnapshot.findUnique({ where: { tenantId_kind_cliniceaId: { tenantId, kind: 'VOUCHER', cliniceaId: v.ID } } });
+    if (!snap || snap.hash !== voucherHash(v)) return true;
+    const live = await this.prisma.syncJob.findFirst({ where: { tenantId, entity: 'VOUCHER', cliniceaId: v.ID }, orderBy: { createdAt: 'desc' } });
+    return !live || live.status === 'DEAD';
+  }
+
+  /** A record needs a job if it was never synced or its financial content or status changed. */
+  private async changed(tenantId: string, kind: 'BILL' | 'PAYMENT', id: string, hash: string, status: string | undefined, deleted: boolean | undefined) {
+    const snap = await this.prisma.sourceSnapshot.findUnique({ where: { tenantId_kind_cliniceaId: { tenantId, kind, cliniceaId: id } } });
+    if (!snap) return true;
+    if (snap.hash !== hash) return true;
+    if (!!deleted !== snap.isDeleted) return true;
+    const rawStatus = kind === 'BILL' ? ((snap.raw as { BillStatus?: string })?.BillStatus ?? '') : snap.isDeleted ? 'VOID' : '';
+    if ((status ?? '') !== rawStatus) return true;
+    // Snapshot exists and matches: was it actually synced (or deliberately skipped)?
+    const live = await this.prisma.syncJob.findFirst({ where: { tenantId, entity: kind, cliniceaId: id }, orderBy: { createdAt: 'desc' } });
+    return !live || live.status === 'DEAD';
+  }
+}

@@ -1,0 +1,156 @@
+import { SyncError } from '../common/errors';
+import { fmt, fromFils, toFils } from '../common/money';
+import { cliniceaTaxKey } from '../integrations/clinicea.client';
+import type { CliniceaBill, CliniceaBillItem } from '../integrations/clinicea.types';
+import type { WafeqLineItem } from '../integrations/wafeq.client';
+
+export interface MappingSet {
+  clinics: { cliniceaClinicId: string; clinicName: string; wafeqCostCenterId: string | null; wafeqBranchId: string | null; placeOfSupply?: string | null; enabled: boolean }[];
+  taxes: { cliniceaTaxId: string; cliniceaName: string; ratePercent: number; wafeqTaxRateId: string }[];
+  income: { itemType: string; itemCategory: string; wafeqAccountId: string }[];
+  paymentModes: { paymentMode: string; wafeqAccountId: string }[];
+}
+
+export interface BuiltLines {
+  lines: WafeqLineItem[];
+  /** Expected document total (tax inclusive) in fils, always positive. */
+  totalFils: number;
+  /** Expected VAT in fils, always positive. */
+  taxFils: number;
+  branch: string | null;
+  costCenter: string | null;
+  /** Wafeq PlaceOfSupplyEnum for the clinic's emirate. */
+  placeOfSupply: string;
+}
+
+export const PLACES_OF_SUPPLY = ['ABU_DHABI', 'AJMAN', 'DUBAI', 'FUJAIRAH', 'RAS_AL_KHAIMAH', 'SHARJAH', 'UMM_AL_QUWAIN', 'OUTSIDE_UAE'];
+
+export function clinicMapping(m: MappingSet, clinicId: string | undefined) {
+  const c = m.clinics.find((x) => x.cliniceaClinicId === clinicId);
+  if (!c) {
+    throw new SyncError('CONFIGURATION', 'CLINIC_NOT_MAPPED', `Clinic ${clinicId ?? '(none)'} has no mapping. Add it under Mappings > Clinics.`, { clinicId });
+  }
+  if (c.enabled && !c.wafeqCostCenterId) {
+    throw new SyncError('CONFIGURATION', 'COST_CENTER_NOT_MAPPED', `Clinic "${c.clinicName}" has no Wafeq cost centre.`, { clinicId });
+  }
+  return c;
+}
+
+export function incomeAccount(m: MappingSet, item: CliniceaBillItem): string {
+  const type = item.ItemType ?? '';
+  const cat = item.ItemCategory ?? '';
+  const hit =
+    m.income.find((x) => x.itemType === type && x.itemCategory === cat) ??
+    m.income.find((x) => x.itemType === type && x.itemCategory === '*') ??
+    m.income.find((x) => x.itemType === '*' && x.itemCategory === cat) ??
+    m.income.find((x) => x.itemType === '*' && x.itemCategory === '*');
+  if (!hit) {
+    throw new SyncError('CONFIGURATION', 'INCOME_ACCOUNT_NOT_MAPPED', `No income account for item type "${type || '-'}", category "${cat || '-'}". Add a default under Mappings > Income accounts.`, { type, cat });
+  }
+  return hit.wafeqAccountId;
+}
+
+export function taxRate(m: MappingSet, item: CliniceaBillItem): string | null {
+  const rate = Number(item.TaxRate ?? 0);
+  const taxFils = Math.abs(toFils(item.TaxAmount));
+  const key = cliniceaTaxKey(item);
+  if (!key) {
+    if (rate === 0 && taxFils === 0) return null;
+    throw new SyncError('CONFIGURATION', 'TAX_NOT_IDENTIFIED', `Item "${item.ItemName}" carries tax but no Clinicea tax ID or name.`);
+  }
+  const hit = m.taxes.find((t) => t.cliniceaTaxId === key);
+  if (!hit) {
+    if (rate === 0 && taxFils === 0) return null;
+    throw new SyncError('CONFIGURATION', 'TAX_NOT_MAPPED', `Clinicea tax "${item.TaxName ?? item.TaxID}" (${rate}%) is not mapped to a Wafeq tax rate.`, { taxId: key });
+  }
+  if (item.TaxRate !== undefined && item.TaxRate !== null && Math.abs(Number(hit.ratePercent) - rate) > 0.0001) {
+    throw new SyncError('CONFIGURATION', 'TAX_RATE_MISMATCH', `Clinicea tax "${hit.cliniceaName}" is ${rate}% on this bill but mapped as ${hit.ratePercent}%.`, { taxId: key });
+  }
+  return hit.wafeqTaxRateId;
+}
+
+/**
+ * Clinicea bill items -> Wafeq tax-inclusive line items.
+ * unit_amount = item TotalAmount / Quantity (after discount, VAT included). When that doesn't divide
+ * exactly to the fil, the line becomes quantity 1 with "x N" in the description, so the Wafeq total
+ * equals the Clinicea total exactly.
+ */
+export function buildLines(bill: CliniceaBill, m: MappingSet): BuiltLines {
+  const clinic = clinicMapping(m, bill.OrganisationID);
+  const items = bill.BillItems ?? [];
+  if (!items.length) throw new SyncError('VALIDATION', 'NO_ITEMS', `Bill ${bill.InvoiceNo} has no items.`);
+
+  const lines: WafeqLineItem[] = [];
+  let totalFils = 0;
+  let taxFils = 0;
+  for (const item of items) {
+    const qty = Math.abs(Number(item.Quantity ?? 1)) || 1;
+    const gross = item.TotalAmount ?? item.ItemTotal ?? Number(item.SellingPrice ?? 0) * qty - Number(item.DiscountAmount ?? 0);
+    const grossFils = Math.abs(toFils(gross));
+    const unitFils = grossFils / qty;
+    const exact = Number.isInteger(unitFils);
+    const name = [item.ItemName ?? 'Item', item.ItemCode ? `(${item.ItemCode})` : ''].filter(Boolean).join(' ');
+    lines.push({
+      description: exact ? name : `${name} × ${qty}`,
+      quantity: exact ? qty : 1,
+      unit_amount: fromFils(exact ? unitFils : grossFils),
+      account: incomeAccount(m, item),
+      tax_rate: taxRate(m, item),
+      cost_center: clinic.wafeqCostCenterId,
+    });
+    totalFils += grossFils;
+    taxFils += Math.abs(toFils(item.TaxAmount));
+  }
+
+  const billTotalFils = Math.abs(toFils(bill.BillTotal));
+  if (bill.BillTotal !== undefined && bill.BillTotal !== null && billTotalFils !== totalFils) {
+    throw new SyncError(
+      'VALIDATION',
+      'ITEMS_DONT_ADD_UP',
+      `Bill ${bill.InvoiceNo}: items add up to ${fmt(totalFils)} but the bill total is ${fmt(billTotalFils)}. Bill-level discounts or round-off need review.`,
+      { itemsTotal: fmt(totalFils), billTotal: fmt(billTotalFils) },
+    );
+  }
+  return { lines, totalFils, taxFils, branch: clinic.wafeqBranchId, costCenter: clinic.wafeqCostCenterId, placeOfSupply: clinic.placeOfSupply || 'DUBAI' };
+}
+
+/** Compares what Wafeq calculated with what Clinicea billed. */
+export function checkTotals(expected: { totalFils: number; taxFils: number }, actual: { amount: number; tax_amount: number }, toleranceFils: number) {
+  const dAmount = Math.abs(toFils(actual.amount) - expected.totalFils);
+  const dTax = Math.abs(toFils(actual.tax_amount) - expected.taxFils);
+  return {
+    ok: dAmount <= toleranceFils && dTax <= toleranceFils,
+    detail: {
+      cliniceaTotal: fmt(expected.totalFils),
+      wafeqTotal: fmt(toFils(actual.amount)),
+      cliniceaVat: fmt(expected.taxFils),
+      wafeqVat: fmt(toFils(actual.tax_amount)),
+    },
+  };
+}
+
+export function paymentAccount(m: MappingSet, mode: string | undefined): string {
+  const key = (mode ?? '').trim();
+  const hit = m.paymentModes.find((p) => p.paymentMode.toLowerCase() === key.toLowerCase()) ?? m.paymentModes.find((p) => p.paymentMode === '*');
+  if (!hit) {
+    throw new SyncError('CONFIGURATION', 'PAYMENT_MODE_NOT_MAPPED', `Payment mode "${key || '(blank)'}" is not mapped to a Wafeq payment account.`, { mode: key });
+  }
+  return hit.wafeqAccountId;
+}
+
+export function cleanEmail(v: string | undefined): string | undefined {
+  const s = (v ?? '').trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) ? s : undefined;
+}
+
+/** Best-effort E.164 for UAE numbers; other formats pass through when they look like phone numbers. */
+export function cleanPhone(v: string | undefined): string | undefined {
+  const s = (v ?? '').replace(/[\s()-]/g, '');
+  if (!s) return undefined;
+  if (/^\+\d{7,15}$/.test(s)) return s;
+  if (/^00\d{7,15}$/.test(s)) return '+' + s.slice(2);
+  if (/^05\d{8}$/.test(s)) return '+971' + s.slice(1);
+  if (/^9715\d{8}$/.test(s)) return '+' + s;
+  if (/^\d{7,15}$/.test(s)) return s;
+  return undefined;
+}

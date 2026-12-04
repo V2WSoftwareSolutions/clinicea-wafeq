@@ -1,0 +1,58 @@
+# Production-like stack. TLS terminates in front of "web" (load balancer, Caddy, Traefik...).
+# Secrets come from .env next to this file (see apps/api/.env.example); never commit it.
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: cw
+      MYSQL_USER: cw
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    volumes: [mysql:/var/lib/mysql]
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"], interval: 10s, retries: 10 }
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes: [redis:/data]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 10s }
+
+  api:
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    env_file: .env
+    environment:
+      DATABASE_URL: mysql://cw:${MYSQL_PASSWORD}@mysql:3306/cw
+      REDIS_URL: redis://redis:6379/0
+      RUN_WORKERS: "false"
+      RUN_SCHEDULERS: "false"
+      # Load balancer + nginx in front of the API: per-IP sign-in and webhook limits need the real client IP.
+      TRUST_PROXY_HOPS: "2"
+    depends_on: { mysql: { condition: service_healthy }, redis: { condition: service_healthy } }
+    restart: unless-stopped
+
+  worker:
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    env_file: .env
+    environment:
+      DATABASE_URL: mysql://cw:${MYSQL_PASSWORD}@mysql:3306/cw
+      REDIS_URL: redis://redis:6379/0
+      RUN_WORKERS: "true"
+      RUN_SCHEDULERS: "true"
+    command: ["node", "dist/worker.js"]
+    # The worker serves no HTTP, so the image's HTTP healthcheck does not apply to it.
+    healthcheck: { disable: true }
+    # Let running jobs finish on shutdown instead of waiting for the stuck-job sweeper.
+    stop_grace_period: 60s
+    depends_on: { api: { condition: service_started } }
+    restart: unless-stopped
+
+  web:
+    build: { context: ., dockerfile: apps/web/Dockerfile }
+    ports: ["8080:80"]
+    depends_on: [api]
+    restart: unless-stopped
+
+volumes:
+  mysql:
+  redis:

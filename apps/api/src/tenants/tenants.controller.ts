@@ -1,0 +1,318 @@
+import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Put, Req } from '@nestjs/common';
+import { Type } from 'class-transformer';
+import { IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { AuditService } from '../audit/audit.service';
+import { AuthService } from '../auth/auth.service';
+import { accessibleTenantIds, actorOf, AuthedRequest, AuthUser, CurrentUser, RequirePermission } from '../auth/auth.types';
+import { PrismaService } from '../common/prisma.service';
+import { ConnectionsService } from '../integrations/connections.service';
+import { JobsService } from '../sync/jobs.service';
+import { PollingService } from '../sync/polling.service';
+import { isTimezone, snapshotDates } from '../sync/classify';
+
+class CreateTenantDto {
+  @IsString() @MinLength(2) @MaxLength(120) name!: string;
+  @IsOptional() @IsString() @MaxLength(200) legalName?: string;
+  @IsOptional() @Matches(/^\d{15}$/, { message: 'UAE TRN is 15 digits' }) trn?: string;
+  @IsOptional() @IsEmail() contactEmail?: string;
+  @IsOptional() @IsString() timezone?: string;
+  @IsOptional() @IsIn(['AED', 'SAR', 'USD']) currency?: string;
+}
+
+class UpdateTenantDto {
+  @IsOptional() @IsString() @MinLength(2) @MaxLength(120) name?: string;
+  @IsOptional() @IsString() @MaxLength(200) legalName?: string;
+  @IsOptional() @Matches(/^(\d{15})?$/, { message: 'UAE TRN is 15 digits' }) trn?: string;
+  @IsOptional() @IsEmail() contactEmail?: string;
+  @IsOptional() @IsString() timezone?: string;
+}
+
+class StatusDto {
+  @IsIn(['ACTIVE', 'PAUSED', 'DISABLED']) status!: 'ACTIVE' | 'PAUSED' | 'DISABLED';
+}
+
+class SettingsDto {
+  @IsOptional() @IsBoolean() syncEnabled?: boolean;
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) syncStartDate?: string;
+  @IsOptional() @IsBoolean() finalizeInvoices?: boolean;
+  @IsOptional() @IsBoolean() reissueOnEdit?: boolean;
+  @IsOptional() @IsBoolean() syncPurchases?: boolean;
+  @IsOptional() @IsString() writeOffAccountId?: string | null;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(1) totalsTolerance?: number;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(15) @Max(1440) pollIntervalMinutes?: number;
+}
+
+class KeyDto {
+  @IsString() @MinLength(8) @MaxLength(500) apiKey!: string;
+  @IsOptional() @IsString() organizationId?: string;
+}
+
+class OrgDto {
+  @IsString() organizationId!: string;
+}
+
+class MemberDto {
+  @IsEmail() email!: string;
+  @IsOptional() @IsString() @MinLength(2) name?: string;
+  @IsOptional() @IsString() @MinLength(10) password?: string;
+  @IsIn(['TENANT_ADMIN', 'SUPPORT']) role!: 'TENANT_ADMIN' | 'SUPPORT';
+}
+
+@Controller('api/tenants')
+export class TenantsController {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly connections: ConnectionsService,
+    private readonly polling: PollingService,
+    private readonly jobs: JobsService,
+  ) {}
+
+  @Get()
+  async list(@CurrentUser() user: AuthUser) {
+    const ids = accessibleTenantIds(user);
+    const tenants = await this.prisma.tenant.findMany({
+      where: ids ? { id: { in: ids } } : {},
+      include: { settings: true, clinicea: true, wafeq: true },
+      orderBy: { name: 'asc' },
+    });
+    const counts = await this.prisma.syncJob.groupBy({ by: ['tenantId', 'status'], where: { tenantId: { in: tenants.map((t) => t.id) } }, _count: true });
+    const last = await this.prisma.syncJob.groupBy({ by: ['tenantId'], where: { tenantId: { in: tenants.map((t) => t.id) }, status: 'SUCCEEDED' }, _max: { finishedAt: true } });
+    return tenants.map((t) => ({
+      id: t.id,
+      name: t.name,
+      status: t.status,
+      syncEnabled: t.settings?.syncEnabled ?? false,
+      clinicea: t.clinicea?.status ?? 'NOT_CONFIGURED',
+      wafeq: t.wafeq?.status ?? 'NOT_CONFIGURED',
+      wafeqOrganization: t.wafeq?.organizationName ?? null,
+      pending: counts.filter((c) => c.tenantId === t.id && ['PENDING', 'RUNNING', 'WAITING_DEPENDENCY'].includes(c.status)).reduce((s, c) => s + c._count, 0),
+      failed: counts.filter((c) => c.tenantId === t.id && ['FAILED', 'DEAD'].includes(c.status)).reduce((s, c) => s + c._count, 0),
+      lastSuccessAt: last.find((l) => l.tenantId === t.id)?._max.finishedAt ?? null,
+    }));
+  }
+
+  @Post()
+  @RequirePermission('superadmin')
+  async create(@Body() dto: CreateTenantDto, @Req() req: AuthedRequest) {
+    if (dto.timezone !== undefined && !isTimezone(dto.timezone)) throw new BadRequestException(`Unknown timezone "${dto.timezone}". Use a name such as Asia/Dubai.`);
+    const t = await this.prisma.tenant.create({
+      data: { ...dto, settings: { create: { syncStartDate: new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00Z') } } },
+    });
+    await this.audit.record('tenant.created', { tenantId: t.id, actor: actorOf(req), details: dto });
+    return t;
+  }
+
+  @Get(':tenantId')
+  @RequirePermission('view')
+  async get(@Param('tenantId') tenantId: string) {
+    const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, include: { settings: true } });
+    if (!t) throw new NotFoundException('Tenant not found');
+    return { ...t, connections: await this.connections.view(tenantId) };
+  }
+
+  @Patch(':tenantId')
+  @RequirePermission('configure')
+  async update(@Param('tenantId') tenantId: string, @Body() dto: UpdateTenantDto, @Req() req: AuthedRequest) {
+    if (dto.timezone !== undefined && !isTimezone(dto.timezone)) throw new BadRequestException(`Unknown timezone "${dto.timezone}". Use a name such as Asia/Dubai.`);
+    const before = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
+    if (!before) throw new NotFoundException('Tenant not found');
+    const t = await this.prisma.tenant.update({ where: { id: tenantId }, data: { ...dto, trn: dto.trn === '' ? null : dto.trn } });
+    let redated: Awaited<ReturnType<typeof redateSnapshots>> | undefined;
+    if (dto.timezone && dto.timezone !== before.timezone) redated = await redateSnapshots(this.prisma, tenantId, dto.timezone);
+    await this.audit.record('tenant.updated', { tenantId, actor: actorOf(req), details: { ...dto, ...(redated ? { redated } : {}) } });
+    return { ...t, redated };
+  }
+
+  @Post(':tenantId/status')
+  @RequirePermission('superadmin')
+  async setStatus(@Param('tenantId') tenantId: string, @Body() dto: StatusDto, @Req() req: AuthedRequest) {
+    const t = await this.prisma.tenant.update({ where: { id: tenantId }, data: { status: dto.status } });
+    await this.audit.record('tenant.status_changed', { tenantId, actor: actorOf(req), details: dto });
+    return t;
+  }
+
+  @Get(':tenantId/settings')
+  @RequirePermission('view')
+  settings(@Param('tenantId') tenantId: string) {
+    return this.prisma.tenantSettings.upsert({ where: { tenantId }, create: { tenantId }, update: {} });
+  }
+
+  @Put(':tenantId/settings')
+  @RequirePermission('configure')
+  async updateSettings(@Param('tenantId') tenantId: string, @Body() dto: SettingsDto, @Req() req: AuthedRequest) {
+    if (dto.syncEnabled) {
+      const r = await readiness(this.prisma, tenantId);
+      if (!r.ready) throw new BadRequestException({ message: 'Finish setup before switching sync on', missing: r.items.filter((i) => !i.ok).map((i) => i.label) });
+    }
+    const data = { ...dto, syncStartDate: dto.syncStartDate ? new Date(dto.syncStartDate + 'T00:00:00Z') : undefined };
+    const s = await this.prisma.tenantSettings.upsert({ where: { tenantId }, create: { tenantId, ...data }, update: data });
+    await this.audit.record('tenant.settings_changed', { tenantId, actor: actorOf(req), details: dto });
+    return s;
+  }
+
+  @Get(':tenantId/readiness')
+  @RequirePermission('view')
+  readiness(@Param('tenantId') tenantId: string) {
+    return readiness(this.prisma, tenantId);
+  }
+
+  // ---------------- connections (keys are write-only)
+  @Get(':tenantId/connections')
+  @RequirePermission('view')
+  conns(@Param('tenantId') tenantId: string) {
+    return this.connections.view(tenantId);
+  }
+
+  @Put(':tenantId/connections/clinicea')
+  @RequirePermission('configure')
+  setClinicea(@Param('tenantId') tenantId: string, @Body() dto: KeyDto, @Req() req: AuthedRequest) {
+    return this.connections.setClinicea(tenantId, dto.apiKey, actorOf(req));
+  }
+
+  @Post(':tenantId/connections/clinicea/test')
+  @RequirePermission('configure')
+  testClinicea(@Param('tenantId') tenantId: string) {
+    return this.connections.testClinicea(tenantId);
+  }
+
+  @Post(':tenantId/connections/clinicea/webhook-token')
+  @RequirePermission('configure')
+  rotate(@Param('tenantId') tenantId: string, @Req() req: AuthedRequest) {
+    return this.connections.rotateWebhookToken(tenantId, actorOf(req));
+  }
+
+  @Put(':tenantId/connections/wafeq')
+  @RequirePermission('configure')
+  setWafeq(@Param('tenantId') tenantId: string, @Body() dto: KeyDto, @Req() req: AuthedRequest) {
+    return this.connections.setWafeq(tenantId, dto.apiKey, dto.organizationId, actorOf(req));
+  }
+
+  @Post(':tenantId/connections/wafeq/organization')
+  @RequirePermission('configure')
+  selectOrg(@Param('tenantId') tenantId: string, @Body() dto: OrgDto, @Req() req: AuthedRequest) {
+    return this.connections.selectWafeqOrganization(tenantId, dto.organizationId, actorOf(req));
+  }
+
+  @Post(':tenantId/connections/wafeq/test')
+  @RequirePermission('configure')
+  testWafeq(@Param('tenantId') tenantId: string) {
+    return this.connections.testWafeq(tenantId);
+  }
+
+  // ---------------- manual poll
+  @Post(':tenantId/sync/poll-now')
+  @RequirePermission('operate')
+  async pollNow(@Param('tenantId') tenantId: string, @Req() req: AuthedRequest) {
+    await this.audit.record('sync.poll_now', { tenantId, actor: actorOf(req) });
+    return this.polling.pollTenant(tenantId);
+  }
+
+  @Post(':tenantId/sync/bill/:billId')
+  @RequirePermission('operate')
+  async syncBill(@Param('tenantId') tenantId: string, @Param('billId') billId: string, @Req() req: AuthedRequest) {
+    if (!/^[\w-]{1,64}$/.test(billId)) throw new BadRequestException('Invalid bill ID');
+    await this.audit.record('sync.bill_requested', { tenantId, actor: actorOf(req), target: billId });
+    const r = await this.jobs.enqueue(tenantId, 'BILL', billId, 'MANUAL');
+    return { jobId: r.job.id, created: r.created };
+  }
+
+  // ---------------- members
+  @Get(':tenantId/members')
+  @RequirePermission('view')
+  async members(@Param('tenantId') tenantId: string) {
+    const rows = await this.prisma.tenantUser.findMany({ where: { tenantId }, include: { user: true }, orderBy: { createdAt: 'asc' } });
+    return rows.map((r) => ({ userId: r.userId, email: r.user.email, name: r.user.name, role: r.role, isActive: r.user.isActive, lastLoginAt: r.user.lastLoginAt }));
+  }
+
+  @Post(':tenantId/members')
+  @RequirePermission('configure')
+  async addMember(@Param('tenantId') tenantId: string, @Body() dto: MemberDto, @Req() req: AuthedRequest) {
+    const email = dto.email.toLowerCase().trim();
+    let user = await this.prisma.user.findUnique({ where: { email } });
+    if (!user) {
+      if (!dto.password || !dto.name) throw new BadRequestException('New users need a name and an initial password (10+ characters)');
+      user = await this.prisma.user.create({ data: { email, name: dto.name, passwordHash: await AuthService.hashPassword(dto.password) } });
+    }
+    await this.prisma.tenantUser.upsert({
+      where: { tenantId_userId: { tenantId, userId: user.id } },
+      create: { tenantId, userId: user.id, role: dto.role },
+      update: { role: dto.role },
+    });
+    await this.audit.record('tenant.member_added', { tenantId, actor: actorOf(req), target: email, details: { role: dto.role } });
+    return { userId: user.id, email, role: dto.role };
+  }
+
+  @Delete(':tenantId/members/:userId')
+  @RequirePermission('configure')
+  async removeMember(@Param('tenantId') tenantId: string, @Param('userId') userId: string, @Req() req: AuthedRequest) {
+    if (userId === req.user?.id) throw new BadRequestException("You can't remove yourself");
+    await this.prisma.tenantUser.deleteMany({ where: { tenantId, userId } });
+    await this.audit.record('tenant.member_removed', { tenantId, actor: actorOf(req), target: userId });
+    return { ok: true };
+  }
+}
+
+/**
+ * After a timezone change, re-dates the stored Clinicea records so reconciliation uses the clinic's
+ * days. Documents already in Wafeq keep their dates; the ones now on a different day are returned so
+ * they can be corrected in Wafeq by hand (reconciliation will also flag those days).
+ */
+export async function redateSnapshots(prisma: PrismaService, tenantId: string, timezone: string) {
+  const snaps = await prisma.sourceSnapshot.findMany({ where: { tenantId } });
+  const day = (d: Date | null) => d?.toISOString().slice(0, 10) ?? null;
+  let changed = 0;
+  const moved: { cliniceaId: string; kind: string; reference: string | null; from: string | null; to: string | null }[] = [];
+  for (const s of snaps) {
+    const d = snapshotDates(s.kind, s.docType, (s.raw ?? {}) as Record<string, unknown>, timezone);
+    if (day(d.docDate) === day(s.docDate) && day(d.reversalDate) === day(s.reversalDate)) continue;
+    await prisma.sourceSnapshot.update({ where: { id: s.id }, data: d });
+    changed++;
+    if (day(d.docDate) !== day(s.docDate)) moved.push({ cliniceaId: s.cliniceaId, kind: s.kind, reference: s.reference, from: day(s.docDate), to: day(d.docDate) });
+    // A voucher's second date is when the supplier bill was paid / the return refunded.
+    if (s.kind === 'VOUCHER' && d.reversalDate && day(d.reversalDate) !== day(s.reversalDate)) moved.push({ cliniceaId: s.cliniceaId, kind: 'VOUCHER_PAYMENT', reference: s.reference, from: day(s.reversalDate), to: day(d.reversalDate) });
+  }
+  // Wafeq documents dated on the old day (invoices, expenses, bills, debit notes, payments).
+  const links = moved.length ? await prisma.externalLink.findMany({ where: { tenantId, cliniceaId: { in: moved.map((m) => m.cliniceaId) }, NOT: { wafeqStatus: 'DELETED' } } }) : [];
+  const docTypes: Record<string, string[]> = { BILL: ['INVOICE'], PAYMENT: ['PAYMENT'], VOUCHER: ['EXPENSE', 'BILL', 'DEBIT_NOTE'], VOUCHER_PAYMENT: ['BILL_PAYMENT'] };
+  const wafeqDatedDifferently = moved.flatMap((m) =>
+    links
+      .filter((l) => l.cliniceaId === m.cliniceaId && docTypes[m.kind]?.includes(l.entityType) && day(l.docDate) !== m.to)
+      .map((l) => ({ document: l.reference ?? l.wafeqId, type: l.entityType, wafeqDate: day(l.docDate), cliniceaDate: m.to })),
+  );
+  return { snapshots: changed, wafeqDatedDifferently };
+}
+
+export async function readiness(prisma: PrismaService, tenantId: string) {
+  const [c, w, clinics, taxes, income, modes, settings, expenseDefault, purchaseTaxDefault] = await Promise.all([
+    prisma.cliniceaConnection.findUnique({ where: { tenantId } }),
+    prisma.wafeqConnection.findUnique({ where: { tenantId } }),
+    prisma.clinicMapping.findMany({ where: { tenantId } }),
+    prisma.taxMapping.count({ where: { tenantId } }),
+    prisma.incomeAccountMapping.count({ where: { tenantId, itemType: '*', itemCategory: '*' } }),
+    prisma.paymentModeMapping.count({ where: { tenantId } }),
+    prisma.tenantSettings.findUnique({ where: { tenantId } }),
+    prisma.expenseAccountMapping.count({ where: { tenantId, accountHead: '*' } }),
+    prisma.purchaseTaxMapping.count({ where: { tenantId, cliniceaTaxKey: '*' } }),
+  ]);
+  const items = [
+    { key: 'clinicea', label: 'Clinicea connected', ok: c?.status === 'CONNECTED' },
+    { key: 'webhook', label: 'Clinicea webhook URL generated', ok: !!c?.webhookTokenHash },
+    { key: 'wafeq', label: 'Wafeq connected', ok: w?.status === 'CONNECTED' },
+    { key: 'vat', label: 'Wafeq organisation has a VAT TRN', ok: w?.hasVatTrn === true },
+    { key: 'clinics', label: 'Every enabled clinic has a cost centre', ok: clinics.length > 0 && clinics.filter((x) => x.enabled).every((x) => !!x.wafeqCostCenterId) },
+    // A clinic whose Clinicea has no taxes at all (zero-rated services) has nothing to map.
+    { key: 'taxes', label: 'Tax rates mapped', ok: taxes > 0 || (Array.isArray(c?.taxesJson) && c.taxesJson.length === 0 && !!c.referenceSyncedAt) },
+    { key: 'income', label: 'Default income account set', ok: income > 0 },
+    { key: 'payments', label: 'Payment modes mapped', ok: modes > 0 },
+    { key: 'start', label: 'Sync start date set', ok: !!settings?.syncStartDate },
+    // Only when the purchase side is switched on.
+    ...(settings?.syncPurchases
+      ? [
+          { key: 'expenseDefault', label: 'Default expense account set', ok: expenseDefault > 0 },
+          { key: 'purchaseTaxDefault', label: 'Default purchase VAT rate set', ok: purchaseTaxDefault > 0 },
+        ]
+      : []),
+  ];
+  return { ready: items.every((i) => i.ok), items };
+}

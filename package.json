@@ -1,0 +1,15 @@
+{
+  "name": "clinicea-wafeq",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Multi-tenant one-way Clinicea -> Wafeq accounting integration",
+  "workspaces": ["apps/api", "apps/web"],
+  "scripts": {
+    "dev:api": "npm run dev -w apps/api",
+    "dev:web": "npm run dev -w apps/web",
+    "mock": "npm run mock -w apps/api",
+    "build": "npm run build -w apps/api && npm run build -w apps/web",
+    "test": "npm test -w apps/api",
+    "test:e2e": "npm run test:e2e -w apps/api"
+  }
+}
