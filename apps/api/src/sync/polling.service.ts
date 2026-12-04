@@ -14,6 +14,12 @@ export const OVERLAP_MS = 5 * 60_000;
 /** Pages read per feed per run; a longer catch-up continues on the next run from the saved page. */
 const PAGES_PER_RUN = 20;
 const PAGE_SIZE = CLINICEA_PAGE_SIZE;
+export const REFUND_DELAY_MS = 60_000;
+
+/** Clinicea marks a deleted bill IsDeleted = true and DataStatus = 3 in the v3 bills feed. */
+export function isDeletedBill(b: Pick<CliniceaBill, 'IsDeleted' | 'DataStatus'>): boolean {
+  return b.IsDeleted === true || b.DataStatus === 3;
+}
 
 function parseClinicea(d: string | undefined): Date | null {
   if (!d) return null;
@@ -63,6 +69,17 @@ export class PollingService {
     private readonly inventory: InventoryService,
   ) {}
 
+  /** When each tenant was last polled and is next due (shown on the clinic's Tools tab). */
+  async pollTiming(tenantId: string) {
+    const [settings, cursor] = await Promise.all([
+      this.prisma.tenantSettings.findUnique({ where: { tenantId } }),
+      this.prisma.syncCursor.findUnique({ where: { tenantId_feed: { tenantId, feed: 'bills' } } }),
+    ]);
+    const intervalMinutes = settings?.pollIntervalMinutes ?? 60;
+    const lastAt = cursor?.updatedAt ?? null;
+    return { intervalMinutes, lastAt, nextDueAt: lastAt ? new Date(lastAt.getTime() + intervalMinutes * 60_000) : null, catchingUp: !!cursor?.pendingSince };
+  }
+
   async dueTenants(): Promise<string[]> {
     const tenants = await this.prisma.tenant.findMany({
       where: { status: 'ACTIVE', settings: { syncEnabled: true }, clinicea: { status: 'CONNECTED' }, wafeq: { status: 'CONNECTED' } },
@@ -86,31 +103,34 @@ export class PollingService {
     const result = { bills: 0, deleted: 0, payments: 0, vouchers: 0, stock: 0, queued: 0, complete: true, failed: [] as { feed: string; error: string }[] };
     const failed = result.failed;
 
+    // Deleted bills come through this same feed, flagged IsDeleted / DataStatus 3 (live data,
+    // 2026-12-04). Clinicea's only dedicated endpoint, v1 bills/getDeletedBills, answers HTTP 500
+    // whenever it has a deleted bill to return (every past date and format tried), so it is not used.
     const billsDone = await this.guarded(failed, 'bills', () => this.feed<CliniceaBill>(tenantId, 'bills', start, (since, page) => client.getBillChanges(since, page), async (b) => {
       result.bills++;
-      if (await this.changed(tenantId, 'BILL', b.ID, billFinancialHash(b), b.BillStatus, b.IsDeleted)) {
+      const deleted = isDeletedBill(b);
+      if (deleted) {
+        result.deleted++;
+        // Deleted before it ever reached Wafeq: nothing to undo, no job (and no Clinicea call) needed.
+        const link = await this.prisma.externalLink.findUnique({ where: { tenantId_entityType_cliniceaId: { tenantId, entityType: 'INVOICE', cliniceaId: b.ID } } });
+        if (!link || link.wafeqStatus === 'DELETED') return parseClinicea(b.ModifiedDatetime);
+      }
+      if (await this.changed(tenantId, 'BILL', b.ID, billFinancialHash(b), b.BillStatus, deleted)) {
         await this.jobs.enqueue(tenantId, 'BILL', b.ID, 'POLL', { reference: b.InvoiceNo });
         result.queued++;
       }
       return parseClinicea(b.ModifiedDatetime);
     }));
 
-    const deletedDone = await this.guarded(failed, 'deletedBills', () => this.feed<CliniceaBill>(tenantId, 'deletedBills', start, (since, page) => client.getDeletedBills(since, page), async (b) => {
-      result.deleted++;
-      const link = await this.prisma.externalLink.findUnique({ where: { tenantId_entityType_cliniceaId: { tenantId, entityType: 'INVOICE', cliniceaId: b.ID } } });
-      if (link && link.wafeqStatus !== 'DELETED') {
-        await this.jobs.enqueue(tenantId, 'DELETED_BILL', b.ID, 'POLL', { reference: b.InvoiceNo });
-        result.queued++;
-      }
-      return parseClinicea(b.ModifiedDatetime);
-    }, null)); // v1 endpoint takes no page size
-
     const paymentsDone = await this.guarded(failed, 'payments', () => this.feed<CliniceaPayment>(tenantId, 'payments', start, (since, page) => client.getPaymentChanges(since, page), async (p) => {
       result.payments++;
       const voided = classifyPayment(p) === 'VOID';
       if (await this.changed(tenantId, 'PAYMENT', p.ID, paymentHash(p), voided ? 'VOID' : '', voided)) {
         const billIds = [...new Set([...(p.BillPay ?? []).map((a) => a.BillingID), p.PaymentBillID].filter(Boolean))] as string[];
-        await this.jobs.enqueue(tenantId, 'PAYMENT', p.ID, 'POLL', { reference: p.PaymentReceiptNo, context: { billIds, payload: p, untrusted: false } });
+        // A refund is often read in the same poll as the overpayment or cancellation that created the
+        // credit it pays out: start it a minute later so that credit is in Wafeq first.
+        const delayMs = classifyPayment(p) === 'REFUND' ? REFUND_DELAY_MS : 0;
+        await this.jobs.enqueue(tenantId, 'PAYMENT', p.ID, 'POLL', { reference: p.PaymentReceiptNo, context: { billIds, payload: p, untrusted: false }, delayMs });
         result.queued++;
       }
       return parseClinicea(p.ModifiedDatetime);
@@ -138,7 +158,7 @@ export class PollingService {
       }));
     }
 
-    result.complete = billsDone && deletedDone && paymentsDone && vouchersDone && stockDone;
+    result.complete = billsDone && paymentsDone && vouchersDone && stockDone;
     this.log.log(`Tenant ${tenantId}: polled ${JSON.stringify(result)}`);
     return result;
   }

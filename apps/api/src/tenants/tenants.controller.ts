@@ -245,6 +245,13 @@ export class TenantsController {
     return this.inventory.postClosedDays(tenantId);
   }
 
+  /** Last poll and when the scheduler will next poll this clinic (each poll, manual or not, restarts the interval). */
+  @Get(':tenantId/sync/poll-timing')
+  @RequirePermission('view')
+  pollTiming(@Param('tenantId') tenantId: string) {
+    return this.polling.pollTiming(tenantId);
+  }
+
   // ---------------- manual poll
   @Post(':tenantId/sync/poll-now')
   @RequirePermission('operate')

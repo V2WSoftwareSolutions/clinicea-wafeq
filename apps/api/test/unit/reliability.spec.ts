@@ -215,3 +215,16 @@ describe('a failing Clinicea feed does not stop the poll', () => {
     await expect(guarded([], 'bills', async () => { throw new SyncError('AUTH', 'CLINICEA_401', 'key'); })).rejects.toThrow('key');
   });
 });
+
+describe('deleted bills come from the v3 feed (live 2026-12-04)', () => {
+  const { isDeletedBill, REFUND_DELAY_MS } = require('../../src/sync/polling.service');
+  it('reads IsDeleted / DataStatus 3 as deleted', () => {
+    expect(isDeletedBill({ IsDeleted: true, DataStatus: 3 })).toBe(true);
+    expect(isDeletedBill({ IsDeleted: false, DataStatus: 3 })).toBe(true);
+    expect(isDeletedBill({ IsDeleted: false, DataStatus: 2 })).toBe(false);
+    expect(isDeletedBill({})).toBe(false);
+  });
+  it('refunds wait long enough for the receipt of the same poll', () => {
+    expect(REFUND_DELAY_MS).toBeGreaterThanOrEqual(30_000);
+  });
+});

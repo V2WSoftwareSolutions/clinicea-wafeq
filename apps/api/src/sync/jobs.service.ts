@@ -40,10 +40,10 @@ export class JobsService {
    * One live job per Clinicea record (unique activeLock). A second trigger while a job is live
    * marks it to run once more after it finishes, instead of creating a duplicate.
    */
-  async enqueue(tenantId: string, entity: Entity, cliniceaId: string, trigger: Trigger, opts: { reference?: string; context?: Record<string, unknown> } = {}): Promise<{ job: SyncJob; created: boolean }> {
+  async enqueue(tenantId: string, entity: Entity, cliniceaId: string, trigger: Trigger, opts: { reference?: string; context?: Record<string, unknown>; delayMs?: number } = {}): Promise<{ job: SyncJob; created: boolean }> {
     try {
       const job = await this.prisma.syncJob.create({
-        data: { tenantId, entity, cliniceaId, trigger, reference: opts.reference, context: (opts.context ?? {}) as object },
+        data: { tenantId, entity, cliniceaId, trigger, reference: opts.reference, context: (opts.context ?? {}) as object, ...(opts.delayMs ? { nextRunAt: new Date(Date.now() + opts.delayMs) } : {}) },
       });
       await this.wake(job.id, tenantId, job.nextRunAt);
       return { job, created: true };

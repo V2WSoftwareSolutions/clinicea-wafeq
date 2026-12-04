@@ -80,21 +80,28 @@ export class WorkerService implements OnApplicationBootstrap, OnModuleDestroy {
 
   async startSchedulers() {
     const q = this.queues.scheduler;
-    await q.upsertJobScheduler('sweep', { every: 60_000 }, { name: 'sweep' });
-    await q.upsertJobScheduler('poll', { every: 5 * 60_000 }, { name: 'poll' });
-    await q.upsertJobScheduler('monitor', { every: 2 * 3600_000 }, { name: 'monitor' });
-    await q.upsertJobScheduler('reconcile', { pattern: '30 * * * *', tz: 'UTC' }, { name: 'reconcile' });
-    await q.upsertJobScheduler('inventory', { pattern: '45 * * * *', tz: 'UTC' }, { name: 'inventory' });
-    await q.upsertJobScheduler('retention', { pattern: '15 0 * * *', tz: 'UTC' }, { name: 'retention' });
+    // Finished runs are pruned: without this every run (the sweep alone runs 1,440 times a day) left
+    // its job record in Redis for good.
+    const keep = { removeOnComplete: { count: 50 }, removeOnFail: { count: 200 } };
+    await q.upsertJobScheduler('sweep', { every: 60_000 }, { name: 'sweep', opts: keep });
+    await q.upsertJobScheduler('poll', { every: 5 * 60_000 }, { name: 'poll', opts: keep });
+    await q.upsertJobScheduler('monitor', { every: 2 * 3600_000 }, { name: 'monitor', opts: keep });
+    await q.upsertJobScheduler('reconcile', { pattern: '30 * * * *', tz: 'UTC' }, { name: 'reconcile', opts: keep });
+    await q.upsertJobScheduler('inventory', { pattern: '45 * * * *', tz: 'UTC' }, { name: 'inventory', opts: keep });
+    await q.upsertJobScheduler('retention', { pattern: '15 0 * * *', tz: 'UTC' }, { name: 'retention', opts: keep });
     const w = new Worker(
       SCHEDULER_QUEUE,
       async (job) => {
         switch (job.name) {
           case 'sweep':
             return this.jobs.sweep();
-          case 'poll':
-            for (const t of await this.polling.dueTenants()) await this.safe(`poll ${t}`, () => this.polling.pollTenant(t));
+          case 'poll': {
+            // Logged every run, also when nothing is due, so "is the scheduler running?" has an answer.
+            const due = await this.polling.dueTenants();
+            this.log.log({ msg: `Scheduled poll: ${due.length} clinic(s) due`, task: 'poll', due: due.length });
+            for (const t of due) await this.safe(`poll ${t}`, () => this.polling.pollTenant(t));
             return;
+          }
           case 'monitor':
             for (const t of await this.activeTenants()) await this.safe(`monitor ${t}`, () => this.monitor.checkTenant(t));
             return;

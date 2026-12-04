@@ -895,6 +895,8 @@ function Tools({ tenantId }: { tenantId: string }) {
   const [billId, setBillId] = useState('');
   const [out, setOut] = useState<string | null>(null);
   const act = useAction();
+  const timing = useApi<{ intervalMinutes: number; lastAt: string | null; nextDueAt: string | null; catchingUp: boolean }>(`/api/tenants/${tenantId}/sync/poll-timing`, { refreshMs: 30000 });
+  const nextIn = timing.data?.nextDueAt ? Math.max(0, Math.round((Date.parse(timing.data.nextDueAt) - Date.now()) / 60000)) : null;
   return (
     <div className="grid grid-2">
       <Card title={t('toolsPollTitle')}>
@@ -902,11 +904,18 @@ function Tools({ tenantId }: { tenantId: string }) {
           <p className="muted" style={{ margin: 0 }}>
             {t('toolsPollIntro')}
           </p>
+          {timing.data && (
+            <p className="small" style={{ margin: 0 }}>
+              {timing.data.lastAt ? t('toolsPollLast', { ago: timeAgo(timing.data.lastAt) }) : t('toolsPollNever')}{' '}
+              {timing.data.catchingUp ? t('toolsPollCatchingUp') : nextIn !== null ? t('toolsPollNext', { minutes: String(nextIn), interval: String(timing.data.intervalMinutes) }) : ''}
+            </p>
+          )}
           <div>
             <Button disabled={act.busy} onClick={() => act.run(async () => {
               const r = await api<{ bills: number; deleted: number; payments: number; vouchers?: number; queued: number; failed?: { feed: string; error: string }[] }>(`/api/tenants/${tenantId}/sync/poll-now`, { method: 'POST' });
               const failed = (r.failed ?? []).map((f) => `${t(`toolsFeed_${f.feed}`)} (${f.error})`).join('; ');
               setOut(t('toolsPollResult', { bills: r.bills, deleted: r.deleted, payments: r.payments, vouchers: r.vouchers ?? 0, queued: r.queued }) + (failed ? ' ' + t('toolsPollFailed', { feeds: failed }) : ''));
+              timing.reload();
             })}>
               {t('toolsPollNow')}
             </Button>
