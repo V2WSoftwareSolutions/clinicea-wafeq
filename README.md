@@ -44,7 +44,7 @@ npm run dev -w apps/web   # terminal 2 (from repo root): dashboard on http://loc
 ```bash
 cp apps/api/.env.example .env     # real secrets; add MYSQL_PASSWORD and MYSQL_ROOT_PASSWORD
 docker compose up -d --build      # mysql, redis, api, worker, web (nginx on :8080)
-docker compose exec api npm run seed
+docker compose exec api npm run seed:prod
 ```
 
 - Put TLS in front of `web` (HTTPS is required: tokens and webhooks carry secrets). Set `PUBLIC_BASE_URL` to the public HTTPS address.

@@ -1,8 +1,9 @@
-/* Creates the first Super Admin from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD. Safe to run again. */
+/* Creates the first Super Admin from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD. Safe to run again.
+ * Dev: npm run seed (ts-node). Docker / built app: npm run seed:prod (node dist/seed.js). */
 import 'dotenv/config';
 import * as bcrypt from 'bcryptjs';
 import { PrismaMariaDb } from '@prisma/adapter-mariadb';
-import { PrismaClient } from '../src/generated/prisma/client';
+import { PrismaClient } from './generated/prisma/client';
 
 async function main() {
   const email = process.env.SEED_ADMIN_EMAIL?.toLowerCase().trim();

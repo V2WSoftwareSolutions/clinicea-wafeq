@@ -7,7 +7,8 @@
     "start": "node dist/main.js",
     "start:worker": "node dist/worker.js",
     "dev": "ts-node-dev --respawn --transpile-only src/main.ts",
-    "seed": "ts-node --transpile-only prisma/seed.ts",
+    "seed": "ts-node --transpile-only src/seed.ts",
+    "seed:prod": "node dist/seed.js",
     "migrate": "prisma migrate deploy",
     "test": "jest --config jest.config.js",
     "rotate-keys": "ts-node --transpile-only scripts/rotate-keys.ts"
