@@ -1,5 +1,5 @@
 import { BadRequestException, Body, Controller, Get, NotFoundException, Param, Post, Query, Req } from '@nestjs/common';
-import { IsIn, IsOptional, IsString } from 'class-validator';
+import { IsIn, IsOptional, IsString, Length } from 'class-validator';
 import { accessibleTenantIds, actorOf, AuthedRequest, AuthUser, CurrentUser, RequirePermission } from '../auth/auth.types';
 import { PrismaService } from '../common/prisma.service';
 import { JobsService } from '../sync/jobs.service';
@@ -8,6 +8,10 @@ class BulkRetryDto {
   @IsOptional() @IsString() tenantId?: string;
   @IsOptional() @IsIn(['FAILED', 'DEAD', 'WAITING_DEPENDENCY']) status?: string;
   @IsOptional() @IsString() errorCode?: string;
+}
+
+class DismissDto {
+  @IsString() @Length(3, 300) reason: string;
 }
 
 function scope(user: AuthUser, tenantId?: string) {
@@ -196,6 +200,13 @@ export class MonitoringController {
     const ids = accessibleTenantIds(user);
     if (!job || (ids && !ids.includes(job.tenantId))) throw new NotFoundException('Job not found');
     return this.jobs.retry(ids, id, actorOf(req));
+  }
+
+  /** Close a job that needs no sync (junk event, or booked in Wafeq by hand), with a reason. */
+  @Post('jobs/:id/dismiss')
+  @RequirePermission('operate')
+  async dismiss(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: DismissDto, @Req() req: AuthedRequest) {
+    return this.jobs.dismiss(accessibleTenantIds(user), id, dto.reason.trim(), actorOf(req));
   }
 
   @Post('jobs/retry-bulk')

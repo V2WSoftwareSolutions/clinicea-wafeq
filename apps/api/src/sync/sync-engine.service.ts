@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import { NotCaughtUpError } from '../common/errors';
 import type { CliniceaBill } from '../integrations/clinicea.types';
-import { classifyBill, localDate } from './classify';
+import { classifyBill, localDate, olderThanEvent } from './classify';
 import { InvoiceSync } from './engine/invoices';
 import { LinkStore } from './engine/links';
 import { PaymentSync } from './engine/payments';
@@ -34,7 +35,16 @@ export class SyncEngine {
 
   async runBill(ctx: SyncContext, billId: string): Promise<Outcome> {
     const bill = await ctx.clinicea.getBill(billId);
-    step(ctx, 'clinicea.getBill', { billId, found: !!bill });
+    step(ctx, 'clinicea.getBill', { billId, found: !!bill, modified: bill?.ModifiedDatetime });
+    // A webhook said this bill was added or changed: if Clinicea's API doesn't show that yet, read again later
+    // rather than treating it as deleted or unchanged.
+    const event = ctx.hints.webhook as { operation?: string; modified?: string } | undefined;
+    if (event && event.operation !== 'delete') {
+      if (!bill) throw new NotCaughtUpError('Clinicea sent a webhook for this bill, but its API does not return the bill yet');
+      if (olderThanEvent(bill.ModifiedDatetime, event.modified)) {
+        throw new NotCaughtUpError(`Clinicea's API still returns the version of ${bill.InvoiceNo} from ${bill.ModifiedDatetime}; the webhook was for ${event.modified}`);
+      }
+    }
     if (!bill) {
       // Not returned any more: treat like a deletion, which only reverses what was synced.
       return this.reversals.runDeletedBill(ctx, billId, null);

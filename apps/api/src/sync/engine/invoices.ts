@@ -5,7 +5,7 @@ import type { CliniceaBill } from '../../integrations/clinicea.types';
 import type { WafeqInvoice } from '../../integrations/wafeq.client';
 import { billFinancialHash, localDate } from '../classify';
 import { Outcome, step, SyncContext } from '../sync-context';
-import { buildLines, checkTotals } from '../transform';
+import { buildLines, checkTotals, usesDefaultIncome } from '../transform';
 import { ContactSync } from './contacts';
 import { CreditNotes } from './credit-notes';
 import { ext, LinkStore } from './links';
@@ -30,7 +30,20 @@ export class InvoiceSync {
       return this.handleEdit(ctx, bill, existing, hash);
     }
 
+    // Insurance / corporate bill with a patient share (e.g. 2,000 insurer + 500 patient): one invoice to
+    // the bill-to party would overstate what the insurer owes. Held for review until the split is built.
+    const insurerFils = toFils(bill.BillInsuranceTotalAmount ?? 0);
+    const patientFils = toFils(bill.BillPatientTotalAmount ?? 0);
+    if (insurerFils > 0 && patientFils > 0) {
+      throw new SyncError(
+        'BUSINESS',
+        'INSURANCE_SPLIT_NEEDS_REVIEW',
+        `Bill ${bill.InvoiceNo} is shared: ${fmt(insurerFils)} from ${bill.BillToName || 'the insurer'} and ${fmt(patientFils)} from the patient. Shared bills are not posted automatically yet; book it in Wafeq by hand, then mark this job resolved.`,
+      );
+    }
+
     const built = buildLines(bill, ctx.mappings, ctx.country);
+    if ((bill.BillItems ?? []).some((i) => usesDefaultIncome(ctx.mappings, i))) ctx.warnings.push('DEFAULT_INCOME_ACCOUNT_USED');
     const contactId = await this.contacts.ensureContact(ctx, bill);
     const externalId = ext.bill(bill.ID);
     let inv = await ctx.wafeq.findInvoice(externalId);

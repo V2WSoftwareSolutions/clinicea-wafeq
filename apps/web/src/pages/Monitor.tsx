@@ -209,6 +209,7 @@ function JobDrawer({ id, onClose, onRetried }: { id: string | null; onClose: () 
   const t = useT('monitor');
   const { data: j } = useApi<JobDetail>(id ? `/api/jobs/${id}` : null);
   const act = useAction();
+  const [reason, setReason] = useState('');
   return (
     <Drawer
       open={!!id}
@@ -239,6 +240,27 @@ function JobDrawer({ id, onClose, onRetried }: { id: string | null; onClose: () 
               </Button>
             )}
           </div>
+          {['FAILED', 'DEAD', 'WAITING_DEPENDENCY', 'PENDING'].includes(j.status) && (
+            <div className="row gap wrap">
+              <Input placeholder={t('dismissReason')} value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
+              <Button
+                size="sm"
+                disabled={act.busy || reason.trim().length < 3}
+                onClick={() =>
+                  act.run(async () => {
+                    const res = await api<{ ok: boolean; message?: string }>(`/api/jobs/${j.id}/dismiss`, { method: 'POST', body: { reason: reason.trim() } });
+                    if (!res.ok) throw new Error(res.message ?? 'Could not dismiss');
+                    setReason('');
+                    onRetried();
+                    onClose();
+                  })
+                }
+              >
+                {t('dismiss')}
+              </Button>
+            </div>
+          )}
+          {act.error && <Alert tone="bad">{act.error}</Alert>}
           {j.lastError && (
             <Alert tone={j.status === 'FAILED' || j.status === 'DEAD' ? 'bad' : 'warn'}>
               <b>

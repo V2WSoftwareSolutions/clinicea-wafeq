@@ -1,9 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { DependencyError, SyncError } from '../../common/errors';
+import { DependencyError, NotCaughtUpError, SyncError } from '../../common/errors';
 import { fmt, fromFils, toFils } from '../../common/money';
 import type { CliniceaPayment } from '../../integrations/clinicea.types';
 import type { WafeqPayment } from '../../integrations/wafeq.client';
-import { advanceAllocations, classifyPayment, localDate, paymentHash, receiptAllocations, refundAllocations, splitReceipt } from '../classify';
+import { advanceAllocations, classifyPayment, localDate, olderThanEvent, paymentHash, receiptAllocations, refundAllocations, splitReceipt } from '../classify';
 import { Outcome, step, SyncContext } from '../sync-context';
 import { paymentAccount } from '../transform';
 import { ContactSync } from './contacts';
@@ -22,8 +22,9 @@ export class PaymentSync {
   async runPayment(ctx: SyncContext, paymentId: string): Promise<Outcome> {
     const p = await this.latestPayment(ctx, paymentId);
     if (!p) {
-      // An unconfirmed webhook is never grounds for removing a payment: the scheduled check decides.
-      if (ctx.hints.untrusted === true) return { status: 'SKIPPED', summary: 'Payment not confirmed by Clinicea yet; the scheduled check will pick it up' };
+      // An unconfirmed webhook is never grounds for removing a payment. Clinicea's change feed lags its
+      // webhooks by a few seconds, so read again shortly; after that the scheduled check decides.
+      if (ctx.hints.untrusted === true) throw new NotCaughtUpError('Clinicea sent a webhook for this payment, but its change feed does not show it yet');
       const link = await this.links.get(ctx, 'PAYMENT', paymentId);
       if (link && link.wafeqStatus !== 'DELETED') return this.voidPayment(ctx, paymentId, 'no longer returned by Clinicea');
       return { status: 'SKIPPED', summary: 'Payment not found in Clinicea' };
@@ -66,9 +67,14 @@ export class PaymentSync {
     // adds a negative line (the money becomes the patient's advance); using the advance on another
     // bill adds a positive line there. The cash is booked where it was first received; the advance
     // is the cancelled invoice's open credit note, applied to the new bill (applyAdvanceUse).
-    const allocations = kind === 'REFUND' ? refundAllocations(p) : receiptAllocations(p, amountFils);
+    // First sync: the bills' net amounts. A bill that was paid and later cancelled or exchanged has its
+    // own credit note, which closes it in Wafeq whichever order the two arrive in.
+    const firstSync = !existing;
+    const allocations = kind === 'REFUND' ? refundAllocations(p) : receiptAllocations(p, amountFils, firstSync);
     let advanceFils = 0;
     let advanceOnMain = false;
+    /** Invoices whose credit-note application was lowered to fit this payment: restored if it fails. */
+    const madeRoom: { invoiceId: string; billId: string }[] = [];
 
     // Wafeq keeps a deleted payment's external_id reserved: a replacement gets a versioned one.
     const externalId = existing ? `${ext.payment(p.ID)}-${hash.slice(0, 8)}` : ext.payment(p.ID);
@@ -109,6 +115,7 @@ export class PaymentSync {
         const inv = await this.links.get(ctx, 'INVOICE', a.billId);
         if (!inv || inv.wafeqStatus === 'DELETED') throw new DependencyError(`Invoice for bill ${a.billId} is not in Wafeq yet`, { entity: 'BILL', cliniceaId: a.billId });
         await this.credits.makeRoomForPayment(ctx, inv.wafeqId, a.billId, a.fils);
+        madeRoom.push({ invoiceId: inv.wafeqId, billId: a.billId });
         contact = contact ?? inv.contactWafeqId;
         invPays.push({ invoice: inv.wafeqId, amount: fromFils(a.fils), amount_to_pcy: fromFils(a.fils) });
       }
@@ -132,7 +139,17 @@ export class PaymentSync {
     body.contact = contact;
 
     if (!wp) {
-      wp = await ctx.wafeq.createPayment(body, this.links.key(ctx, 'create-payment', p.ID, hash));
+      try {
+        wp = await ctx.wafeq.createPayment(body, this.links.key(ctx, 'create-payment', p.ID, hash));
+      } catch (e) {
+        // Don't leave a cancelled bill's credit half-applied because its payment was rejected.
+        for (const r of madeRoom) {
+          const cn = await this.links.findReversal(ctx, r.billId);
+          if (cn) await this.credits.apply(ctx, r.invoiceId, cn.id, cn.wafeqId, body.date).catch(() => undefined);
+          step(ctx, 'restoreCreditApplication', { invoice: r.invoiceId });
+        }
+        throw e;
+      }
       step(ctx, 'wafeq.createPayment', { id: wp.id, amount: body.amount, invoices: body.invoice_payments?.length ?? 0, creditNotes: body.credit_note_payments?.length ?? 0 });
     }
     if (advanceOnMain) {
@@ -150,7 +167,7 @@ export class PaymentSync {
       await this.links.save(ctx, 'PAYMENT', `${p.ID}:advance`, { id: ap.id, external_id: advExt, status: 'POSTED' }, { sourceHash: hash, amount: advanceFils, clinicId: p.OrganisationID, docDate: body.date, reference: `${p.PaymentReceiptNo ?? ''} (advance)`, contact });
       await this.recordAdvance(ctx, p, ap, advanceFils, contact, body.date);
     }
-    if (kind !== 'REFUND') await this.applyAdvanceUse(ctx, p, amountFils, payDate);
+    if (kind !== 'REFUND') await this.applyAdvanceUse(ctx, p, amountFils, payDate, firstSync);
     await this.links.save(ctx, 'PAYMENT', p.ID, { id: wp.id, external_id: externalId, status: 'POSTED' }, {
       sourceHash: hash,
       amount: amountFils * (kind === 'REFUND' ? -1 : 1),
@@ -238,7 +255,11 @@ export class PaymentSync {
     if (ctx.hints.untrusted === true) {
       // A webhook body is only a trigger: anyone holding the URL could send one. Replace it with the
       // same payment as read from Clinicea's change feed; if Clinicea doesn't confirm it, use nothing.
-      payload = (await this.paymentFromFeed(ctx, paymentId, payload?.ModifiedDatetime)) ?? undefined;
+      const announced = payload?.ModifiedDatetime;
+      payload = (await this.paymentFromFeed(ctx, paymentId, announced)) ?? undefined;
+      if (payload && olderThanEvent(payload.ModifiedDatetime, announced)) {
+        throw new NotCaughtUpError(`Clinicea's change feed still has the version of this payment from ${payload.ModifiedDatetime}; the webhook was for ${announced}`);
+      }
       if (payload) billIds = [...new Set([...(payload.BillPay ?? []).map((a) => a.BillingID), payload.PaymentBillID, ...billIds].filter(Boolean))] as string[];
     }
     for (const billId of billIds) {
@@ -279,8 +300,8 @@ export class PaymentSync {
    * The advance used on other bills: allocations beyond the cash received. They are paid with the
    * open credit notes of the cancelled bills this payment came off. Returns the amount applied.
    */
-  private async applyAdvanceUse(ctx: SyncContext, p: CliniceaPayment, amountFils: number, date: string | null): Promise<number> {
-    const uses = advanceAllocations(p, amountFils);
+  private async applyAdvanceUse(ctx: SyncContext, p: CliniceaPayment, amountFils: number, date: string | null, net = false): Promise<number> {
+    const uses = advanceAllocations(p, amountFils, net);
     if (!uses.length) return 0;
     const sources = [...new Set((p.BillPay ?? []).filter((a) => a.BillingID && toFils(a.PaidAmt) < 0).map((a) => a.BillingID as string))];
     let applied = 0;

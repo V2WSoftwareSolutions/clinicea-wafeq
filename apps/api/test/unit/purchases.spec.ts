@@ -52,9 +52,13 @@ describe('accounts and tax', () => {
     expect(expenseAccount(m, 'Rent')).toBe('acc-general');
     expect(() => expenseAccount({ ...m, expenseAccounts: [] }, 'Rent')).toThrow(/no Wafeq account/);
   });
-  it('a manual expense uses its named tax (default rate when not mapped by name); no tax name means no VAT', () => {
+  it('a manual expense uses its named tax (default rate when not mapped by name)', () => {
     expect(purchaseTax(m, manualExpense, 'EXPENSE')).toEqual({ id: 'tax-in-5', ratePercent: 5 });
-    expect(purchaseTax(m, { ...manualExpense, TaxName: '' }, 'EXPENSE')).toBeNull();
+  });
+  it('an expense without VAT uses the "No VAT" mapping; Wafeq rejects tax_rate null (Voucher 9, live 2026-12-04)', () => {
+    expect(() => purchaseTax(m, { ...manualExpense, TaxName: '' }, 'EXPENSE')).toThrow(expect.objectContaining({ code: 'NO_VAT_RATE_NOT_MAPPED', errorClass: 'CONFIGURATION' }));
+    const withNone = { ...m, purchaseTaxes: [...m.purchaseTaxes, { cliniceaTaxKey: 'none', ratePercent: 0, wafeqTaxRateId: 'tax-in-0' }] };
+    expect(purchaseTax(withNone, { ...manualExpense, TaxName: '' }, 'EXPENSE')).toEqual({ id: 'tax-in-0', ratePercent: 0 });
   });
   it('stock vouchers carry no tax name, so they use the default purchase rate', () => expect(purchaseTax(m, stockVoucher, 'STOCK_BILL')).toEqual({ id: 'tax-in-5', ratePercent: 5 }));
 });

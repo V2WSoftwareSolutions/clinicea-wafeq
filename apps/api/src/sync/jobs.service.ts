@@ -2,7 +2,7 @@ import { withLogContext } from '../common/logger';
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Actor, AuditService } from '../audit/audit.service';
 import { env } from '../common/env';
-import { asSyncError, DependencyError, SyncError } from '../common/errors';
+import { asSyncError, DependencyError, NotCaughtUpError, SyncError } from '../common/errors';
 import { toFils } from '../common/money';
 import { PrismaService, SyncJob } from '../common/prisma.service';
 import { RedisService } from '../common/redis.service';
@@ -17,6 +17,9 @@ type Entity = 'BILL' | 'PAYMENT' | 'DELETED_BILL' | 'VOUCHER';
 type Trigger = 'WEBHOOK' | 'POLL' | 'MANUAL' | 'DEPENDENCY';
 
 const MAX_DEPENDENCY_WAITS = 3;
+/** Clinicea lagging its own webhook: read again after 30 s, 60 s, 90 s... (about 7.5 min in all), then leave it to the poll. */
+const MAX_CATCH_UP_WAITS = 5;
+const CATCH_UP_WAIT_MS = 30_000;
 /** A RUNNING job's worker refreshes heartbeatAt this often. */
 export const HEARTBEAT_MS = 30_000;
 /** No heartbeat for this long (4 missed beats) means the worker died and the job can run again. */
@@ -184,6 +187,24 @@ export class JobsService {
       });
       const r = await this.enqueue(tenantId, dep.entity, dep.cliniceaId, 'DEPENDENCY');
       if (!r.created && ['SUCCEEDED', 'SKIPPED'].includes(r.job.status)) await this.releaseDependents(tenantId, dep.entity, dep.cliniceaId);
+      return;
+    }
+    if (err instanceof NotCaughtUpError) {
+      // Clinicea's API lagging its own webhook: wait and read again. Not a fault, so it uses no retry
+      // attempt and doesn't count towards the circuit breaker. If it never catches up, the scheduled
+      // poll is the safety net: it reads the change feed and queues the record again.
+      const waits = Number(context.catchUpWaits ?? 0) + 1;
+      if (waits > MAX_CATCH_UP_WAITS) {
+        this.log.warn({ msg: 'Clinicea still not caught up; leaving it to the scheduled poll', errorCode: err.code });
+        await this.prisma.syncJob.update({
+          where: { id: jobId },
+          data: { ...base, status: 'SKIPPED', activeLock: null, finishedAt: new Date(), heartbeatAt: null, result: { summary: `${err.message}. The scheduled poll will pick it up.` } },
+        });
+        return;
+      }
+      const at = new Date(Date.now() + CATCH_UP_WAIT_MS * waits);
+      await this.prisma.syncJob.update({ where: { id: jobId }, data: { ...base, status: 'PENDING', attempts: { decrement: 1 }, nextRunAt: at, context: { ...context, catchUpWaits: waits } as object } });
+      await this.wake(jobId, tenantId, at);
       return;
     }
     if (err.errorClass === 'RATE_LIMITED') {
@@ -366,6 +387,23 @@ export class JobsService {
     });
     await this.wake(job.id, job.tenantId, at);
     await this.audit.record('sync.job_retried', { tenantId: job.tenantId, actor, target: job.id, details: { entity: job.entity, cliniceaId: job.cliniceaId } });
+    return { ok: true };
+  }
+
+  /**
+   * Closes a job that needs no sync: a junk event, or a record booked in Wafeq by hand. Kept (as
+   * SKIPPED, with who and why) so the record's trace still explains what happened.
+   */
+  async dismiss(tenantIds: string[] | null, jobId: string, reason: string, actor: Actor) {
+    const job = await this.prisma.syncJob.findUnique({ where: { id: jobId } });
+    if (!job || (tenantIds && !tenantIds.includes(job.tenantId))) throw new NotFoundException('Job not found');
+    if (!['FAILED', 'DEAD', 'WAITING_DEPENDENCY', 'PENDING'].includes(job.status)) return { ok: false, message: `Job is ${job.status.toLowerCase()}` };
+    const who = actor.email ?? 'a user';
+    await this.prisma.syncJob.update({
+      where: { id: job.id },
+      data: { status: 'SKIPPED', activeLock: null, finishedAt: new Date(), heartbeatAt: null, errorClass: null, errorCode: null, lastError: null, result: { summary: `Dismissed by ${who}: ${reason}` } },
+    });
+    await this.audit.record('sync.job_dismissed', { tenantId: job.tenantId, actor, target: job.id, details: { entity: job.entity, cliniceaId: job.cliniceaId, reason } });
     return { ok: true };
   }
 

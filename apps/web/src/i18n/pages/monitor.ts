@@ -46,6 +46,8 @@ export const monitor: Messages = {
     'trigger.DEPENDENCY': 'dependency',
 
     retryNow: 'Retry now',
+    dismiss: 'Dismiss',
+    dismissReason: 'Reason for dismissing (e.g. test event, booked in Wafeq by hand)',
     attemptsOne: '1 attempt',
     attemptsMany: '{n} attempts',
     triggeredBy: 'triggered by {trigger}',
@@ -58,6 +60,7 @@ export const monitor: Messages = {
     'errorClass.DEPENDENCY': 'waiting for another record',
     fixConfiguration: 'Fix the mapping or setting on the clinic page, then retry.',
     'warning.INSURANCE_SPLIT': 'Insurance share on this bill: invoiced to the bill-to party only. Review.',
+    'warning.DEFAULT_INCOME_ACCOUNT_USED': 'An item has no income mapping of its own and was booked to the default (catch-all) income account. Review the mapping.',
     'warning.CONTACT_WITHOUT_EMAIL_OR_PHONE': 'Contact created without email or phone.',
     'warning.UNALLOCATED_AMOUNT_KEPT_AS_CREDIT': 'Part of the payment is not allocated to a bill; it stays as customer credit.',
     'warning.USED_EVENT_PAYLOAD': 'Payment taken as Clinicea reported it (webhook or change feed); it has no bill to re-read it from, e.g. a refund of an advance.',
@@ -141,6 +144,8 @@ export const monitor: Messages = {
     'trigger.DEPENDENCY': 'سجل مرتبط',
 
     retryNow: 'إعادة المحاولة الآن',
+    dismiss: 'تجاهل',
+    dismissReason: 'سبب التجاهل (مثل: حدث تجريبي، أو سُجّل في Wafeq يدويًا)',
     attemptsOne: 'محاولة واحدة',
     attemptsMany: 'المحاولات: {n}',
     triggeredBy: 'المصدر: {trigger}',
@@ -153,6 +158,7 @@ export const monitor: Messages = {
     'errorClass.DEPENDENCY': 'بانتظار سجل آخر',
     fixConfiguration: 'صحّح الربط أو الإعداد في صفحة العيادة، ثم أعد المحاولة.',
     'warning.INSURANCE_SPLIT': 'تتضمن هذه الفاتورة حصة تأمين: صدرت الفاتورة للجهة المحاسَبة فقط. يُرجى المراجعة.',
+    'warning.DEFAULT_INCOME_ACCOUNT_USED': 'أحد البنود ليس له ربط إيرادات خاص به، فسُجّل في حساب الإيرادات الافتراضي. يُرجى مراجعة الربط.',
     'warning.CONTACT_WITHOUT_EMAIL_OR_PHONE': 'تم إنشاء جهة الاتصال بدون بريد إلكتروني أو رقم هاتف.',
     'warning.UNALLOCATED_AMOUNT_KEPT_AS_CREDIT': 'جزء من الدفعة غير مخصص لأي فاتورة، ويبقى رصيدًا دائنًا للعميل.',
     'warning.USED_EVENT_PAYLOAD': 'أُخذت الدفعة كما أرسلها Clinicea (Webhook أو موجز التغييرات)؛ لا توجد فاتورة لإعادة قراءتها منها، مثل استرداد دفعة مقدمة.',

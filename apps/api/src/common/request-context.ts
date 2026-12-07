@@ -47,7 +47,16 @@ export class AllExceptionsFilter extends BaseExceptionFilter {
   private readonly log = new Logger('Unhandled');
 
   catch(exception: unknown, host: ArgumentsHost) {
-    if (exception instanceof HttpException && exception.getStatus() < 500) return super.catch(exception, host);
+    if (exception instanceof HttpException && exception.getStatus() < 500) {
+      // Webhook URLs carry a secret token: never echo the path ("Cannot GET /webhooks/...") or details.
+      const r = host.switchToHttp().getRequest<Request>();
+      if (r.originalUrl?.startsWith('/webhooks/')) {
+        const status = exception.getStatus();
+        host.switchToHttp().getResponse<Response>().status(status).json({ statusCode: status, message: status === 404 ? 'Not found' : 'Request rejected' });
+        return;
+      }
+      return super.catch(exception, host);
+    }
     const res = host.switchToHttp().getResponse<Response>();
     const req = host.switchToHttp().getRequest<Request>();
     const requestId = (logContext().requestId as string) ?? res.getHeader('X-Request-Id');

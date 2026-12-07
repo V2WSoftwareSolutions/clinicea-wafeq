@@ -33,6 +33,16 @@ export class DependencyError extends SyncError {
   }
 }
 
+/**
+ * Clinicea sends a webhook before its read API shows the change: for a few seconds the bill is
+ * "not found" or still the old version. The job waits and reads again; it is not a failure.
+ */
+export class NotCaughtUpError extends SyncError {
+  constructor(message: string) {
+    super('TRANSIENT', 'CLINICEA_NOT_CAUGHT_UP', message);
+  }
+}
+
 export function asSyncError(e: unknown): SyncError {
   if (e instanceof SyncError) return e;
   // Anything else is a bug or an infrastructure fault (DB, Redis). Retried, but kept recognisable

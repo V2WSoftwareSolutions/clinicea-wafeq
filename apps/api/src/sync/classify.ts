@@ -87,6 +87,17 @@ export function localDate(value: string | undefined, timezone: string): string |
   return new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
 }
 
+/**
+ * True when the record Clinicea returned is older than the change a webhook announced: its API
+ * hasn't caught up yet. Both are Clinicea timestamps in the same form; unreadable values never block.
+ */
+export function olderThanEvent(current: string | undefined, eventModified: unknown): boolean {
+  if (typeof eventModified !== 'string' || !eventModified || !current) return false;
+  const t = (v: string) => new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : v + 'Z').getTime();
+  const [a, b] = [t(current), t(eventModified)];
+  return Number.isFinite(a) && Number.isFinite(b) && a < b;
+}
+
 /** True for a valid IANA timezone name such as "Asia/Dubai". */
 export function isTimezone(tz: string): boolean {
   try {
@@ -118,13 +129,23 @@ export function snapshotDates(kind: string, docType: string, raw: Record<string,
   return { docDate: day(raw.PaymentDate), reversalDate: null };
 }
 
-/** Positive BillPay lines in time order (the order Clinicea recorded them). */
-function positiveLines(p: CliniceaPayment) {
+/**
+ * Positive BillPay lines in time order (the order Clinicea recorded them).
+ * With net, each bill's lines are summed first: a bill paid and then cancelled or exchanged
+ * (+2,500 then -2,500) holds none of the money any more. Used when a payment is first synced, so
+ * the result is the same whether the cancellation reached Wafeq before or after the payment.
+ */
+function positiveLines(p: CliniceaPayment, net = false) {
   const lines = p.BillPay?.length ? p.BillPay : p.PaymentBillID ? [{ BillingID: p.PaymentBillID, PaidAmt: p.PaymentPaidAmt, BillPayDate: p.PaymentDate }] : [];
-  return lines
-    .filter((a) => a.BillingID && toFilsLocal(a.PaidAmt) > 0)
+  const sorted = lines
+    .filter((a) => a.BillingID && toFilsLocal(a.PaidAmt) !== 0)
     .sort((a, b) => String(a.BillPayDate ?? '').localeCompare(String(b.BillPayDate ?? '')))
     .map((a) => ({ billId: a.BillingID as string, fils: toFilsLocal(a.PaidAmt) }));
+  if (!net) return sorted.filter((a) => a.fils > 0);
+  const total = new Map<string, number>();
+  for (const a of sorted) total.set(a.billId, (total.get(a.billId) ?? 0) + a.fils);
+  const firstSeen = [...new Set(sorted.filter((a) => a.fils > 0).map((a) => a.billId))];
+  return firstSeen.map((billId) => ({ billId, fils: total.get(billId) ?? 0 })).filter((a) => a.fils > 0);
 }
 
 function toFilsLocal(v: unknown) {
@@ -138,10 +159,10 @@ function merge(rows: { billId: string; fils: number }[]) {
 }
 
 /** Where the cash was received: the earliest positive allocations, up to the amount paid. */
-export function receiptAllocations(p: CliniceaPayment, amountFils: number) {
+export function receiptAllocations(p: CliniceaPayment, amountFils: number, net = false) {
   let left = amountFils;
   const out: { billId: string; fils: number }[] = [];
-  for (const a of positiveLines(p)) {
+  for (const a of positiveLines(p, net)) {
     const take = Math.min(left, a.fils);
     if (take > 0) out.push({ billId: a.billId, fils: take });
     left -= take;
@@ -159,10 +180,10 @@ export function splitReceipt(amountFils: number, allocatedFils: number): { invoi
 }
 
 /** The advance used later: positive allocations beyond the amount paid (after a cancellation). */
-export function advanceAllocations(p: CliniceaPayment, amountFils: number) {
+export function advanceAllocations(p: CliniceaPayment, amountFils: number, net = false) {
   let left = amountFils;
   const out: { billId: string; fils: number }[] = [];
-  for (const a of positiveLines(p)) {
+  for (const a of positiveLines(p, net)) {
     const take = Math.min(left, a.fils);
     left -= take;
     if (a.fils - take > 0) out.push({ billId: a.billId, fils: a.fils - take });

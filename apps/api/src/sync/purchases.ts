@@ -71,10 +71,22 @@ export function expenseAccount(m: PurchaseMappings, head: string | undefined): s
  * Wafeq purchase tax for a voucher. Manual expenses name their tax (TaxName); none means no VAT.
  * Stock vouchers and returns never carry a tax name, so they use the default ("*") rate.
  */
+/** Purchase tax mapping row for vouchers that carry no VAT. */
+export const NO_VAT_KEY = 'none';
+
 export function purchaseTax(m: PurchaseMappings, v: CliniceaVoucher, kind: VoucherKind): { id: string; ratePercent: number } | null {
   const name = v.TaxName?.trim();
   if (kind === 'EXPENSE' || kind === 'SUPPLIER_BILL') {
-    if (!name) return null;
+    if (!name) {
+      // No VAT on the voucher. Wafeq still needs a tax rate on every expense: the "No VAT" mapping
+      // (a 0% / out-of-scope purchase rate). Supplier bill lines may go without one.
+      const none = m.purchaseTaxes.find((t) => t.cliniceaTaxKey === NO_VAT_KEY);
+      if (none) return { id: none.wafeqTaxRateId, ratePercent: Number(none.ratePercent) };
+      if (kind === 'EXPENSE') {
+        throw new SyncError('CONFIGURATION', 'NO_VAT_RATE_NOT_MAPPED', `Expense ${v.InvoiceNo} has no VAT, and Wafeq needs a tax rate on every expense. Map "No VAT" to a 0% or out-of-scope purchase rate under Mappings > Purchases.`);
+      }
+      return null;
+    }
     const hit = m.purchaseTaxes.find((t) => t.cliniceaTaxKey === `name:${name}`) ?? m.purchaseTaxes.find((t) => t.cliniceaTaxKey === '*');
     if (!hit) throw new SyncError('CONFIGURATION', 'PURCHASE_TAX_NOT_MAPPED', `Clinicea tax "${name}" on expense ${v.InvoiceNo} has no Wafeq purchase tax rate. Add it under Mappings > Purchases.`, { tax: name });
     return { id: hit.wafeqTaxRateId, ratePercent: Number(hit.ratePercent) };

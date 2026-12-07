@@ -1,9 +1,15 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { CryptoService } from '../common/crypto.service';
 import { PrismaService } from '../common/prisma.service';
 import { JobsService } from '../sync/jobs.service';
 
-type Parsed = { module: 'bill' | 'payment' | 'other'; operation: string; id: string | null; billIds: string[]; reference?: string; modified?: string };
+/** How long after a webhook its job first runs. Clinicea's API was seen lagging its webhooks by a few seconds. */
+const WEBHOOK_DELAY_MS = 10_000;
+/** A Clinicea record ID. */
+export const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type Parsed ={ module: 'bill' | 'payment' | 'other'; operation: string; id: string | null; billIds: string[]; reference?: string; modified?: string };
 
 /**
  * Clinicea webhook intake. Clinicea documents no signature, no retry policy and no payload schema,
@@ -30,7 +36,10 @@ export class WebhooksService {
 
     const payload = (Array.isArray(body) ? body[0] : body) ?? {};
     const parsed = parse(event, payload as Record<string, unknown>);
-    const dedupeKey = this.crypto.sha256([parsed.module, parsed.operation, parsed.id ?? '', parsed.modified ?? this.crypto.sha256(JSON.stringify(payload))].join('|'));
+    // Events with no record ID are never synced: each is stored once as "ignored", not as a repeat of another.
+    const dedupeKey = parsed.id
+      ? this.crypto.sha256([parsed.module, parsed.operation, parsed.id, parsed.modified ?? this.crypto.sha256(JSON.stringify(payload))].join('|'))
+      : this.crypto.sha256(`no-id|${randomUUID()}`);
 
     let ev;
     try {
@@ -51,6 +60,14 @@ export class WebhooksService {
       await this.prisma.webhookEvent.update({ where: { id: ev.id }, data: { status: 'IGNORED', note: 'Tenant disabled' } });
       return { received: true, ignored: true };
     }
+    // Clinicea record IDs are GUIDs. Anything else is never passed on to Clinicea's API: an odd ID
+    // there can come back as 403, which would read as bad credentials and pause the whole clinic.
+    if (parsed.id && !GUID.test(parsed.id)) {
+      this.log.warn({ msg: 'Webhook ignored: record ID is not a Clinicea ID', webhookEventId: ev.id });
+      await this.prisma.webhookEvent.update({ where: { id: ev.id }, data: { status: 'IGNORED', note: 'Record ID is not a Clinicea ID (GUID)' } });
+      return { received: true, ignored: true };
+    }
+    parsed.billIds = parsed.billIds.filter((b) => GUID.test(b));
     if (parsed.module === 'other' || !parsed.id) {
       this.log.warn({ msg: `Webhook ignored: not a billing/payment event or no record ID (event=${event ?? '-'})`, webhookEventId: ev.id, payloadKeys: Object.keys(payload as object).slice(0, 20) });
       await this.prisma.webhookEvent.update({ where: { id: ev.id }, data: { status: 'IGNORED', note: 'Not a billing or payment event, or no record ID' } });
@@ -58,12 +75,15 @@ export class WebhooksService {
     }
 
     // Paused tenants still queue work: jobs wait until the tenant is active again. Nothing is dropped.
+    // Clinicea calls the webhook before its own API shows the change, so give it a head start. The job
+    // still checks (and waits again) if the record it reads is older than this event.
     let job;
     if (parsed.module === 'bill') {
       const entity = parsed.operation === 'delete' ? 'DELETED_BILL' : 'BILL';
-      job = (await this.jobs.enqueue(tenantId, entity, parsed.id, 'WEBHOOK', { reference: parsed.reference })).job;
+      const context = { webhook: { operation: parsed.operation, modified: parsed.modified } };
+      job = (await this.jobs.enqueue(tenantId, entity, parsed.id, 'WEBHOOK', { reference: parsed.reference, context, delayMs: WEBHOOK_DELAY_MS })).job;
     } else {
-      job = (await this.jobs.enqueue(tenantId, 'PAYMENT', parsed.id, 'WEBHOOK', { reference: parsed.reference, context: { billIds: parsed.billIds, payload, untrusted: true } })).job;
+      job = (await this.jobs.enqueue(tenantId, 'PAYMENT', parsed.id, 'WEBHOOK', { reference: parsed.reference, context: { billIds: parsed.billIds, payload, untrusted: true }, delayMs: WEBHOOK_DELAY_MS })).job;
     }
     await this.prisma.webhookEvent.update({ where: { id: ev.id }, data: { status: 'QUEUED', jobId: job.id } });
     this.log.log({ msg: `Webhook ${parsed.module}.${parsed.operation} ${parsed.reference ?? parsed.id} queued`, webhookEventId: ev.id, jobId: job.id, cliniceaId: parsed.id });

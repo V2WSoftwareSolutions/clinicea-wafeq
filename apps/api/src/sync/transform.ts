@@ -45,6 +45,13 @@ export function clinicMapping(m: MappingSet, clinicId: string | undefined) {
   return c;
 }
 
+/** True when the item found no mapping of its own and falls to the catch-all (any type, any category). */
+export function usesDefaultIncome(m: MappingSet, item: CliniceaBillItem): boolean {
+  const type = item.ItemType ?? '';
+  const cat = item.ItemCategory ?? '';
+  return !m.income.some((x) => (x.itemType === type || x.itemType === '*') && (x.itemCategory === cat || x.itemCategory === '*') && !(x.itemType === '*' && x.itemCategory === '*'));
+}
+
 export function incomeAccount(m: MappingSet, item: CliniceaBillItem): string {
   const type = item.ItemType ?? '';
   const cat = item.ItemCategory ?? '';

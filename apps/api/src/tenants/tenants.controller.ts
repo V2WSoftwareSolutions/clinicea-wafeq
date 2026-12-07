@@ -10,6 +10,7 @@ import { JobsService } from '../sync/jobs.service';
 import { PollingService } from '../sync/polling.service';
 import { InventoryService } from '../sync/inventory.service';
 import { isTimezone, snapshotDates } from '../sync/classify';
+import { GUID } from '../webhooks/webhooks.service';
 
 class CreateTenantDto {
   @IsString() @MinLength(2) @MaxLength(120) name!: string;
@@ -263,7 +264,7 @@ export class TenantsController {
   @Post(':tenantId/sync/bill/:billId')
   @RequirePermission('operate')
   async syncBill(@Param('tenantId') tenantId: string, @Param('billId') billId: string, @Req() req: AuthedRequest) {
-    if (!/^[\w-]{1,64}$/.test(billId)) throw new BadRequestException('Invalid bill ID');
+    if (!GUID.test(billId)) throw new BadRequestException('Invalid bill ID: Clinicea bill IDs are GUIDs');
     await this.audit.record('sync.bill_requested', { tenantId, actor: actorOf(req), target: billId });
     const r = await this.jobs.enqueue(tenantId, 'BILL', billId, 'MANUAL');
     return { jobId: r.job.id, created: r.created };

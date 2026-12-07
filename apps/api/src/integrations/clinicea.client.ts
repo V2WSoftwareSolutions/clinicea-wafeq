@@ -50,7 +50,12 @@ export class CliniceaClient {
   /** Number of Clinicea calls made by this client instance (for usage stats). */
   calls = 0;
 
-  private async get<T>(path: string, query: Record<string, string | number | undefined>, allow404 = false): Promise<T> {
+  /**
+   * record: a read of one record by ID. A 401/403 there says nothing about the API key (Clinicea also
+   * answers 403 to some malformed IDs), so it fails only this job instead of pausing the whole clinic.
+   * The feeds and Test connection still detect a revoked key.
+   */
+  private async get<T>(path: string, query: Record<string, string | number | undefined>, allow404 = false, record = false): Promise<T> {
     const slot = await this.limiter.acquire(`${this.tenantId}:clinicea`, [
       { name: 'min', limit: env().CLINICEA_PER_MINUTE, windowMs: 60_000 },
       { name: 'hour', limit: env().CLINICEA_PER_HOUR, windowMs: 3_600_000 },
@@ -61,14 +66,21 @@ export class CliniceaClient {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== '') qs.set(k, String(v));
     this.calls++;
-    const res = await httpCall<T>({
-      vendor: 'Clinicea',
-      method: 'GET',
-      url: `${this.baseUrl}${path}${qs.size ? '?' + qs.toString() : ''}`,
-      headers: { api_key: this.apiKey },
-      allow404,
-    });
-    return res.data;
+    try {
+      const res = await httpCall<T>({
+        vendor: 'Clinicea',
+        method: 'GET',
+        url: `${this.baseUrl}${path}${qs.size ? '?' + qs.toString() : ''}`,
+        headers: { api_key: this.apiKey },
+        allow404,
+      });
+      return res.data;
+    } catch (e) {
+      if (record && e instanceof SyncError && e.errorClass === 'AUTH') {
+        throw new SyncError('VALIDATION', 'CLINICEA_RECORD_REJECTED', `Clinicea refused to return this record (${e.code.replace('CLINICEA_', '')}). The connection itself is fine.`, e.details);
+      }
+      throw e;
+    }
   }
 
   /**
@@ -111,7 +123,7 @@ export class CliniceaClient {
 
   /** The latest state of one bill, with its items. null when Clinicea doesn't know the ID. */
   async getBill(billId: string): Promise<CliniceaBill | null> {
-    const bill = await this.get<CliniceaBill | null>('/api/v3/bills/getBillsDetailsByID', { billingID: billId }, true);
+    const bill = await this.get<CliniceaBill | null>('/api/v3/bills/getBillsDetailsByID', { billingID: billId }, true, true);
     return bill && bill.ID ? bill : null;
   }
 
@@ -132,7 +144,7 @@ export class CliniceaClient {
   }
 
   async getPaymentsByBill(billId: string): Promise<CliniceaPayment[]> {
-    const rows = (await this.get<CliniceaPayment[]>('/api/v3/payments/getPaymentsByBill', { billID: billId })) ?? [];
+    const rows = (await this.get<CliniceaPayment[]>('/api/v3/payments/getPaymentsByBill', { billID: billId }, false, true)) ?? [];
     // This endpoint returns payments without BillPay / PaymentBillID: record which bill they were asked for.
     return rows.map((p) => (p.BillPay?.length || p.PaymentBillID ? p : { ...p, PaymentBillID: billId }));
   }
@@ -149,11 +161,11 @@ export class CliniceaClient {
   }
 
   async getPatient(patientId: string): Promise<CliniceaPatient | null> {
-    return this.get<CliniceaPatient | null>('/api/v3/patients/getPatientByID', { patientID: patientId }, true);
+    return this.get<CliniceaPatient | null>('/api/v3/patients/getPatientByID', { patientID: patientId }, true, true);
   }
 
   async getAddressBook(id: string): Promise<CliniceaAddressBook | null> {
-    return this.get<CliniceaAddressBook | null>('/api/v3/addressbook/getAddressBookByID', { addressBookID: id }, true);
+    return this.get<CliniceaAddressBook | null>('/api/v3/addressbook/getAddressBookByID', { addressBookID: id }, true, true);
   }
 
   /** Income and expense vouchers changed since `since` (expenses, stock received, returns to vendors). */

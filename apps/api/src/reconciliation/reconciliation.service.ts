@@ -9,6 +9,8 @@ interface Totals {
   bills: number;
   returns: number;
   payments: number;
+  /** Cash paid back to patients (Clinicea "Issue Refund" / refund payments). */
+  refunds: number;
   vat: number;
   /** Purchase side: expenses + supplier bills, supplier returns, paid to suppliers net of refunds, input VAT. */
   purchases: number;
@@ -25,6 +27,7 @@ const PURCHASE_KINDS = ['EXPENSE', 'STOCK_BILL', 'SUPPLIER_BILL'];
  *    bills    = bills dated D that were synced as invoices (including ones later cancelled/exchanged)
  *    returns  = return bills dated D + cancellations/exchanges/deletions reversed on D
  *    payments = payments received on D (refunds excluded)
+ *    refunds  = cash refunded to patients on D  <->  Wafeq refund payments (on credit notes)
  *  Wafeq side: read live from Wafeq (invoices, credit notes, payments dated D whose external_id
  *    belongs to this integration and whose link points to the clinic).
  *  Closing: figures typed in from the clinic's daily Closing report (Clinicea has no Closing API).
@@ -64,7 +67,7 @@ export class ReconciliationService {
     const startDate = settings?.syncStartDate ?? null;
     const clin = new Map<string, Totals>();
     const get = (m: Map<string, Totals>, k: string) => {
-      if (!m.has(k)) m.set(k, { bills: 0, returns: 0, payments: 0, vat: 0, purchases: 0, purchaseReturns: 0, supplierPayments: 0, inputVat: 0 });
+      if (!m.has(k)) m.set(k, { bills: 0, returns: 0, payments: 0, refunds: 0, vat: 0, purchases: 0, purchaseReturns: 0, supplierPayments: 0, inputVat: 0 });
       return m.get(k) as Totals;
     };
     for (const s of snaps) {
@@ -90,6 +93,8 @@ export class ReconciliationService {
         }
       } else if (s.kind === 'PAYMENT' && onDocDate && s.docType === 'PAYMENT') {
         t.payments += toFils(s.total);
+      } else if (s.kind === 'PAYMENT' && onDocDate && s.docType === 'REFUND') {
+        t.refunds += Math.abs(toFils(s.total));
       } else if (s.kind === 'VOUCHER' && (bookedVouchers.has(s.cliniceaId) || !startDate || (!!s.docDate && s.docDate >= startDate))) {
         const ret = s.docType === 'SUPPLIER_RETURN';
         if (!ret && !PURCHASE_KINDS.includes(s.docType)) continue; // other income, deleted
@@ -150,7 +155,8 @@ export class ReconciliationService {
       if (clinic === null || !p.external_id?.startsWith('cl-')) continue;
       if (p.external_id.startsWith('cl-pbpay-')) get(waf, clinic).supplierPayments += toFils(p.amount);
       else if (p.external_id.startsWith('cl-dnref-')) get(waf, clinic).supplierPayments -= toFils(p.amount);
-      else if (!(p.credit_note_payments?.length ?? 0)) get(waf, clinic).payments += toFils(p.amount);
+      else if (p.credit_note_payments?.length) get(waf, clinic).refunds += Math.abs(toFils(p.amount));
+      else get(waf, clinic).payments += toFils(p.amount);
     }
     for (const e of exps) {
       const clinic = clinicOf(e.id);
@@ -183,6 +189,7 @@ export class ReconciliationService {
       const diffs = {
         netSales: a.bills - a.returns - (b.bills - b.returns),
         payments: a.payments - b.payments,
+        refunds: a.refunds - b.refunds,
         vat: a.vat - b.vat,
         netPurchases: a.purchases - a.purchaseReturns - (b.purchases - b.purchaseReturns),
         supplierPayments: a.supplierPayments - b.supplierPayments,
@@ -212,7 +219,7 @@ export class ReconciliationService {
         wafeqInputVat: fromFils(b.inputVat),
         difference: fromFils(difference),
         status: status as 'MATCHED' | 'MISMATCH' | 'CLOSING_MISMATCH',
-        details: { differences: Object.fromEntries(Object.entries(diffs).map(([k, v]) => [k, fmt(v)])), grossDifferences: Object.fromEntries(Object.entries(gross).map(([k, v]) => [k, fmt(v)])), closingIssues },
+        details: { refunds: { clinicea: fmt(a.refunds), wafeq: fmt(b.refunds) }, differences: Object.fromEntries(Object.entries(diffs).map(([k, v]) => [k, fmt(v)])), grossDifferences: Object.fromEntries(Object.entries(gross).map(([k, v]) => [k, fmt(v)])), closingIssues },
         computedAt: new Date(),
       };
       const row = await this.prisma.reconciliationDay.upsert({

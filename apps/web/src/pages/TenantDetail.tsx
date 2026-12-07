@@ -383,7 +383,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
       paymentModes: [...new Set([...c.data.paymentModes, ...saved.paymentModes.map((p) => p.paymentMode)])].map((mode) => saved.paymentModes.find((p) => p.paymentMode === mode) ?? { paymentMode: mode, wafeqAccountId: '' }),
       // Purchases: the default row ("*") first, then every Clinicea head / purchase tax, live or saved.
       expenseAccounts: ['*', ...new Set([...(c.data.expenseHeads ?? []), ...savedExpense.map((x) => x.accountHead)].filter((h) => h !== '*'))].map((head) => savedExpense.find((x) => x.accountHead === head) ?? { accountHead: head, wafeqAccountId: '' }),
-      purchaseTaxes: ['*', ...new Set([...(c.data.purchaseTaxes ?? []).map((x) => x.key), ...savedPurchaseTax.map((x) => x.cliniceaTaxKey)].filter((k) => k !== '*'))].map(
+      purchaseTaxes: ['*', 'none', ...new Set([...(c.data.purchaseTaxes ?? []).map((x) => x.key), ...savedPurchaseTax.map((x) => x.cliniceaTaxKey)].filter((k) => k !== '*' && k !== 'none'))].map(
         (key) => savedPurchaseTax.find((x) => x.cliniceaTaxKey === key) ?? { cliniceaTaxKey: key, ratePercent: c.data!.purchaseTaxes?.find((x) => x.key === key)?.rate ?? 5, wafeqTaxRateId: '' },
       ),
     });
@@ -406,6 +406,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
     const w = purchaseRates.find((r) => r.id === x.wafeqTaxRateId);
     if (w?.rate !== undefined) return Number(w.rate);
     if (x.cliniceaTaxKey === '*') return 5;
+    if (x.cliniceaTaxKey === 'none') return 0;
     return Number(purchaseTaxInfo(x.cliniceaTaxKey).rate ?? x.ratePercent ?? 5);
   };
 
@@ -433,7 +434,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
     return r && r.rate !== undefined && Number(r.rate) !== Number(tax.ratePercent) ? t('mapRateDiffers', { clinicea: tax.ratePercent, wafeq: r.rate }) : null;
   };
   const purchaseRateWarn = (x: Mappings['purchaseTaxes'][number]) => {
-    const clinicea = x.cliniceaTaxKey === '*' ? undefined : purchaseTaxInfo(x.cliniceaTaxKey).rate;
+    const clinicea = x.cliniceaTaxKey === '*' ? undefined : x.cliniceaTaxKey === 'none' ? 0 : purchaseTaxInfo(x.cliniceaTaxKey).rate;
     const r = purchaseRates.find((y) => y.id === x.wafeqTaxRateId);
     return clinicea !== undefined && r?.rate !== undefined && Number(r.rate) !== Number(clinicea) ? t('mapRateDiffers', { clinicea, wafeq: r.rate }) : null;
   };
@@ -622,8 +623,9 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
               </thead>
               <tbody>
                 {m.purchaseTaxes.map((x, i) => {
-                  const info = x.cliniceaTaxKey === '*' ? null : purchaseTaxInfo(x.cliniceaTaxKey);
-                  const name = info ? info.name : t('mapPurchaseTaxDefault');
+                  const fixed = x.cliniceaTaxKey === '*' || x.cliniceaTaxKey === 'none';
+                  const info = fixed ? null : purchaseTaxInfo(x.cliniceaTaxKey);
+                  const name = info ? info.name : t(x.cliniceaTaxKey === 'none' ? 'mapPurchaseTaxNone' : 'mapPurchaseTaxDefault');
                   const shownRate = info ? info.rate ?? x.ratePercent : purchaseRates.find((r) => r.id === x.wafeqTaxRateId)?.rate;
                   const warn = purchaseRateWarn(x);
                   return (
