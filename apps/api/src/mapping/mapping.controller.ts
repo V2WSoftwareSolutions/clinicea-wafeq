@@ -55,7 +55,7 @@ export class MappingController {
   ) {}
 
   @Get('mappings')
-  @RequirePermission('view')
+  @RequirePermission('config-view')
   get(@Param('tenantId') tenantId: string) {
     return this.mappings.get(tenantId);
   }
@@ -71,13 +71,13 @@ export class MappingController {
 
   /** Live dropdown values from Wafeq (no hardcoded IDs). */
   @Get('lookups/wafeq')
-  @RequirePermission('view')
+  @RequirePermission('config-view')
   wafeq(@Param('tenantId') tenantId: string, @Query('fresh') fresh?: string) {
     return this.mappings.wafeqLookups(tenantId, fresh === '1');
   }
 
   @Get('lookups/clinicea')
-  @RequirePermission('view')
+  @RequirePermission('config-view')
   clinicea(@Param('tenantId') tenantId: string) {
     return this.mappings.cliniceaLookups(tenantId);
   }

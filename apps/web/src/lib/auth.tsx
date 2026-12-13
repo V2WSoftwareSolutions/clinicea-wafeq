@@ -16,6 +16,8 @@ interface AuthState {
   logout: () => Promise<void>;
   canConfigure: (tenantId: string) => boolean;
   isAdminSomewhere: boolean;
+  /** Member of at least one clinic: may see clinic records (bills, payments, reconciliation). */
+  seesClinicData: boolean;
 }
 
 const Ctx = createContext<AuthState | null>(null);
@@ -48,8 +50,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setAccessToken(null);
         setMe(null);
       },
+      // A Super Admin configures every clinic but sees a clinic's data only as a member of it.
       canConfigure: (tenantId) => !!me && (me.isSuperAdmin || me.memberships.some((m) => m.tenantId === tenantId && m.role === 'TENANT_ADMIN')),
-      isAdminSomewhere: !!me && (me.isSuperAdmin || me.memberships.some((m) => m.role === 'TENANT_ADMIN')),
+      isAdminSomewhere: !!me && me.memberships.some((m) => m.role === 'TENANT_ADMIN'),
+      seesClinicData: !!me && me.memberships.length > 0,
     }),
     [me, loading, loadMe],
   );

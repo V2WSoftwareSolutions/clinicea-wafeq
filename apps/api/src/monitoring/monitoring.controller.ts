@@ -230,8 +230,8 @@ export class MonitoringController {
   @Get('audit')
   async auditLog(@CurrentUser() user: AuthUser, @Query('tenantId') tenantId?: string, @Query('action') action?: string, @Query('page') page = '1') {
     const ids = accessibleTenantIds(user);
-    const canSeeAudit = user.isSuperAdmin || user.memberships.some((m) => m.role === 'TENANT_ADMIN' && (!tenantId || m.tenantId === tenantId));
-    if (!canSeeAudit) throw new BadRequestException('The audit log is for Super Admins and Clinic Admins');
+    const canSeeAudit = user.memberships.some((m) => m.role === 'TENANT_ADMIN' && (!tenantId || m.tenantId === tenantId));
+    if (!canSeeAudit) throw new BadRequestException('The audit log is for Clinic Admins');
     const where: Record<string, unknown> = {};
     if (tenantId) {
       if (ids && !ids.includes(tenantId)) throw new NotFoundException('Clinic not found');

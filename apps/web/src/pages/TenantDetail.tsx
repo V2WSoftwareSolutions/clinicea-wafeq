@@ -83,6 +83,12 @@ const READINESS_TAB: Record<string, string> = {
   inventoryPurchases: 'settings',
 };
 
+/** Members see a clinic's data; a Super Admin who is not a member sees and edits only its configuration. */
+function useSeesData(tenantId: string) {
+  const { me } = useAuth();
+  return !!me?.memberships.some((m) => m.tenantId === tenantId);
+}
+
 export function TenantDetailPage() {
   const t = useT(NS);
   const { tenantId = '' } = useParams();
@@ -93,6 +99,7 @@ export function TenantDetailPage() {
   const tab = TAB_IDS.includes(params.get('tab') ?? '') ? (params.get('tab') as string) : 'setup';
   const setTab = (id: string) => setParams((p) => (p.set('tab', id), p), { replace: true });
   const editable = canConfigure(tenantId);
+  const seesData = useSeesData(tenantId);
   const refresh = () => {
     reload();
     reloadReady();
@@ -108,7 +115,7 @@ export function TenantDetailPage() {
             <Badge status={tenant.status} /> {tenant.settings?.syncEnabled ? t('syncOn') : t('syncOff')} · <span dir="ltr">{tenant.currency}</span> · <span dir="ltr">{tenant.timezone}</span>
           </span>
         }
-        actions={<Link to={`/monitor?tenantId=${tenant.id}`}>{t('openMonitor')}</Link>}
+        actions={seesData ? <Link to={`/monitor?tenantId=${tenant.id}`}>{t('openMonitor')}</Link> : undefined}
       />
       <Tabs
         active={tab}
@@ -1127,7 +1134,8 @@ function InventoryCard({ tenant, editable, onSaved }: { tenant: Tenant; editable
     stockAdjustmentAccountId: s?.stockAdjustmentAccountId ?? '',
   });
   const accounts = useApi<{ inventoryAccounts?: { id: string; label: string }[]; costAccounts?: { id: string; label: string }[] }>(`/api/tenants/${tenant.id}/lookups/wafeq`);
-  const summary = useApi<InventorySummary>(s?.syncInventory ? `/api/tenants/${tenant.id}/inventory` : null);
+  const seesData = useSeesData(tenant.id);
+  const summary = useApi<InventorySummary>(s?.syncInventory && seesData ? `/api/tenants/${tenant.id}/inventory` : null);
   const act = useAction();
   const opts = (xs?: { id: string; label: string }[]) => (xs ?? []).map((a) => ({ value: a.id, label: a.label }));
   const cost = (d: InventorySummary['days'][number], kinds: string[]) => kinds.reduce((sum, k) => sum + (d.kinds[k]?.valueFils ?? 0), 0) / 100;

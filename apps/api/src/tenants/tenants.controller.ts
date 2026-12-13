@@ -93,7 +93,8 @@ export class TenantsController {
 
   @Get()
   async list(@CurrentUser() user: AuthUser) {
-    const ids = accessibleTenantIds(user);
+    // Super Admins see every clinic in this list (status and counts only); others see their own.
+    const ids = user.isSuperAdmin ? null : accessibleTenantIds(user);
     const tenants = await this.prisma.tenant.findMany({
       where: ids ? { id: { in: ids } } : {},
       include: { settings: true, clinicea: true, wafeq: true },
@@ -127,7 +128,7 @@ export class TenantsController {
   }
 
   @Get(':tenantId')
-  @RequirePermission('view')
+  @RequirePermission('config-view')
   async get(@Param('tenantId') tenantId: string) {
     const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, include: { settings: true } });
     if (!t) throw new NotFoundException('Clinic not found');
@@ -156,7 +157,7 @@ export class TenantsController {
   }
 
   @Get(':tenantId/settings')
-  @RequirePermission('view')
+  @RequirePermission('config-view')
   settings(@Param('tenantId') tenantId: string) {
     return this.prisma.tenantSettings.upsert({ where: { tenantId }, create: { tenantId }, update: {} });
   }
@@ -196,14 +197,14 @@ export class TenantsController {
   }
 
   @Get(':tenantId/readiness')
-  @RequirePermission('view')
+  @RequirePermission('config-view')
   readiness(@Param('tenantId') tenantId: string) {
     return readiness(this.prisma, tenantId);
   }
 
   // ---------------- connections (keys are write-only)
   @Get(':tenantId/connections')
-  @RequirePermission('view')
+  @RequirePermission('config-view')
   conns(@Param('tenantId') tenantId: string) {
     return this.connections.view(tenantId);
   }
@@ -262,21 +263,21 @@ export class TenantsController {
 
   /** Last poll and when the scheduler will next poll this clinic (each poll, manual or not, restarts the interval). */
   @Get(':tenantId/sync/poll-timing')
-  @RequirePermission('view')
+  @RequirePermission('config-view')
   pollTiming(@Param('tenantId') tenantId: string) {
     return this.polling.pollTiming(tenantId);
   }
 
   // ---------------- manual poll
   @Post(':tenantId/sync/poll-now')
-  @RequirePermission('operate')
+  @RequirePermission('setup')
   async pollNow(@Param('tenantId') tenantId: string, @Req() req: AuthedRequest) {
     await this.audit.record('sync.poll_now', { tenantId, actor: actorOf(req) });
     return this.polling.pollTenant(tenantId);
   }
 
   @Post(':tenantId/sync/bill/:billId')
-  @RequirePermission('operate')
+  @RequirePermission('setup')
   async syncBill(@Param('tenantId') tenantId: string, @Param('billId') billId: string, @Req() req: AuthedRequest) {
     if (!GUID.test(billId)) throw new BadRequestException('Invalid bill ID: Clinicea bill IDs are GUIDs');
     await this.audit.record('sync.bill_requested', { tenantId, actor: actorOf(req), target: billId });
@@ -289,7 +290,7 @@ export class TenantsController {
    * is matched against bills already read from Clinicea (polling and webhooks store each one).
    */
   @Post(':tenantId/sync/bill')
-  @RequirePermission('operate')
+  @RequirePermission('setup')
   async syncBillByRef(@Param('tenantId') tenantId: string, @Body() dto: BillRefDto, @Req() req: AuthedRequest) {
     const ref = dto.ref.trim();
     let billId = GUID.test(ref) ? ref : null;
@@ -308,14 +309,14 @@ export class TenantsController {
 
   // ---------------- members
   @Get(':tenantId/members')
-  @RequirePermission('view')
+  @RequirePermission('people-view')
   async members(@Param('tenantId') tenantId: string) {
     const rows = await this.prisma.tenantUser.findMany({ where: { tenantId }, include: { user: true }, orderBy: { createdAt: 'asc' } });
     return rows.map((r) => ({ userId: r.userId, email: r.user.email, name: r.user.name, role: r.role, isActive: r.user.isActive, lastLoginAt: r.user.lastLoginAt }));
   }
 
   @Post(':tenantId/members')
-  @RequirePermission('configure')
+  @RequirePermission('people')
   async addMember(@Param('tenantId') tenantId: string, @Body() dto: MemberDto, @Req() req: AuthedRequest) {
     const email = dto.email.toLowerCase().trim();
     let user = await this.prisma.user.findUnique({ where: { email } });
@@ -333,7 +334,7 @@ export class TenantsController {
   }
 
   @Delete(':tenantId/members/:userId')
-  @RequirePermission('configure')
+  @RequirePermission('people')
   async removeMember(@Param('tenantId') tenantId: string, @Param('userId') userId: string, @Req() req: AuthedRequest) {
     if (userId === req.user?.id) throw new BadRequestException("You can't remove yourself");
     await this.prisma.tenantUser.deleteMany({ where: { tenantId, userId } });

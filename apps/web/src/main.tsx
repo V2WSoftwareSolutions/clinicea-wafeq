@@ -18,24 +18,24 @@ import { OverviewPage } from './pages/Overview';
 import { ReconciliationPage } from './pages/Reconciliation';
 import { TenantDetailPage } from './pages/TenantDetail';
 import { TenantsPage } from './pages/Tenants';
-import { UsersPage } from './pages/Users';
 import './styles.css';
 
 function Gate() {
-  const { me, loading } = useAuth();
+  const { me, loading, seesClinicData, isAdminSomewhere } = useAuth();
   const t = useT('common');
   if (loading) return <div className="boot muted">{t('loading')}</div>;
   if (!me) return <LoginPage />;
   return (
     <Routes>
       <Route element={<Layout />}>
-        <Route index element={<OverviewPage />} />
+        {/* Clinic records are for clinic members only; a Super Admin who is not one manages clinics. */}
+        <Route index element={seesClinicData ? <OverviewPage /> : <Navigate to="/tenants" replace />} />
         <Route path="tenants" element={<TenantsPage />} />
         <Route path="tenants/:tenantId" element={<TenantDetailPage />} />
-        <Route path="monitor" element={<MonitorPage />} />
-        <Route path="reconciliation" element={<ReconciliationPage />} />
-        <Route path="users" element={<UsersPage />} />
-        <Route path="audit" element={<AuditPage />} />
+        <Route path="monitor" element={seesClinicData ? <MonitorPage /> : <Navigate to="/tenants" replace />} />
+        <Route path="reconciliation" element={seesClinicData ? <ReconciliationPage /> : <Navigate to="/tenants" replace />} />
+        <Route path="users" element={<Navigate to="/tenants" replace />} />
+        <Route path="audit" element={isAdminSomewhere ? <AuditPage /> : <Navigate to="/tenants" replace />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

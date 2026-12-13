@@ -57,12 +57,14 @@ export class AuthGuard implements CanActivate {
     const tenantId = (req.params?.tenantId as string | undefined) ?? (req.query?.tenantId as string | undefined);
     if (!tenantId) {
       // Cross-tenant listing endpoints filter by accessible tenants themselves.
-      if (permission === 'configure' && !req.user.isSuperAdmin && !req.user.memberships.some((m) => m.role === 'TENANT_ADMIN')) {
+      if (permission === 'configure' && !req.user.memberships.some((m) => m.role === 'TENANT_ADMIN')) {
         throw new ForbiddenException();
       }
       return true;
     }
-    if (!can(req.user, tenantId, 'view')) throw new NotFoundException('Clinic not found');
+    // A Super Admin reaches every clinic's configuration, never its data (view / operate).
+    const configuresAsSuperAdmin = req.user.isSuperAdmin && ['people', 'people-view', 'config-view', 'configure', 'setup'].includes(permission);
+    if (!configuresAsSuperAdmin && !can(req.user, tenantId, 'view')) throw new NotFoundException('Clinic not found');
     if (!can(req.user, tenantId, permission)) throw new ForbiddenException('Your role does not allow this action');
     return true;
   }

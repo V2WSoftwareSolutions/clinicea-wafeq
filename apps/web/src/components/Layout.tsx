@@ -25,7 +25,7 @@ function NavItem({ to, icon, children, end }: { to: string; icon: ReactNode; chi
 }
 
 export function Layout() {
-  const { me, logout, isAdminSomewhere } = useAuth();
+  const { me, logout, isAdminSomewhere, seesClinicData } = useAuth();
   const t = useT('common');
   const [open, setOpen] = useState(false);
   const loc = useLocation();
@@ -50,24 +50,25 @@ export function Layout() {
           </div>
         </div>
         <nav className="nav">
-          <NavItem to="/" end icon={I.overview}>
-            {t('nav.overview')}
-          </NavItem>
+          {seesClinicData && (
+            <NavItem to="/" end icon={I.overview}>
+              {t('nav.overview')}
+            </NavItem>
+          )}
           <NavItem to="/tenants" icon={I.clinics}>
             {t('nav.clinics')}
           </NavItem>
-          <NavItem to="/monitor" icon={I.monitor}>
-            {t('nav.monitor')}
-          </NavItem>
-          <NavItem to="/reconciliation" icon={I.recon}>
-            {t('nav.reconciliation')}
-          </NavItem>
-          {(isAdminSomewhere || me?.isSuperAdmin) && <div className="nav-section">{t('nav.admin')}</div>}
-          {me?.isSuperAdmin && (
-            <NavItem to="/users" icon={I.users}>
-              {t('nav.users')}
+          {seesClinicData && (
+            <NavItem to="/monitor" icon={I.monitor}>
+              {t('nav.monitor')}
             </NavItem>
           )}
+          {seesClinicData && (
+            <NavItem to="/reconciliation" icon={I.recon}>
+              {t('nav.reconciliation')}
+            </NavItem>
+          )}
+          {isAdminSomewhere && <div className="nav-section">{t('nav.admin')}</div>}
           {isAdminSomewhere && (
             <NavItem to="/audit" icon={I.audit}>
               {t('nav.audit')}
