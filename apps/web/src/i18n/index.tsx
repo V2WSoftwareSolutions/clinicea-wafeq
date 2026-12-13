@@ -6,7 +6,6 @@ import { overview } from './pages/overview';
 import { reconciliation } from './pages/reconciliation';
 import { tenantDetail } from './pages/tenantDetail';
 import { tenants } from './pages/tenants';
-import { users } from './pages/users';
 
 export type Lang = 'en' | 'ar';
 export type Dict = Record<string, string>;
@@ -16,7 +15,7 @@ export interface Messages {
   ar: Dict;
 }
 
-const MODULES: Record<string, Messages> = { common, overview, tenants, tenantDetail, monitor, reconciliation, users, audit };
+const MODULES: Record<string, Messages> = { common, overview, tenants, tenantDetail, monitor, reconciliation, audit };
 
 function flatten(lang: Lang): Dict {
   const out: Dict = {};

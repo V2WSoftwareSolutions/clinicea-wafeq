@@ -65,3 +65,15 @@ export function useAuth() {
   if (!c) throw new Error('useAuth outside AuthProvider');
   return c;
 }
+
+/**
+ * The clinics whose records this user may open: their memberships (a Super Admin's list of every
+ * clinic includes ones whose data they cannot see). `adminOnly`: clinics where they are Clinic Admin.
+ */
+export function useMyClinics<T extends { id: string }>(list: T[] | null | undefined, adminOnly = false): T[] | null {
+  const { me } = useAuth();
+  return useMemo(
+    () => (list ? list.filter((c) => me?.memberships.some((m) => m.tenantId === c.id && (!adminOnly || m.role === 'TENANT_ADMIN'))) : null),
+    [list, me, adminOnly],
+  );
+}

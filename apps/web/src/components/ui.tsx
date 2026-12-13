@@ -1,5 +1,5 @@
 import { t } from '../i18n';
-import { useEffect, type ButtonHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type InputHTMLAttributes } from 'react';
+import { useEffect, useRef, useState, type RefObject, type ButtonHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type InputHTMLAttributes } from 'react';
 
 export function Button({ variant = 'secondary', size, className = '', ...p }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger'; size?: 'sm' }) {
   return <button className={`btn btn-${variant} ${size === 'sm' ? 'btn-sm' : ''} ${className}`} {...p} />;
@@ -138,17 +138,38 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
   );
 }
 
-export function Drawer({ open, onClose, title, children }: { open: boolean; onClose: () => void; title: ReactNode; children: ReactNode }) {
+/**
+ * Dialog behaviour shared by Drawer and Modal: Escape closes, focus moves into the dialog when it
+ * opens and back to whatever opened it when it closes.
+ */
+function useDialog(open: boolean, onClose: () => void) {
+  const ref = useRef<HTMLElement | null>(null);
+  // Recorded while rendering, before a field inside the dialog can take focus (autoFocus).
+  const openerRef = useRef<HTMLElement | null>(null);
+  if (open && !openerRef.current) openerRef.current = document.activeElement as HTMLElement | null;
+  if (!open) openerRef.current = null;
   useEffect(() => {
     if (!open) return;
+    const opener = openerRef.current;
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', k);
-    return () => window.removeEventListener('keydown', k);
-  }, [open, onClose]);
+    const first = ref.current?.querySelector<HTMLElement>('input,select,textarea,button:not([aria-label]),[href]');
+    (first ?? ref.current)?.focus();
+    return () => {
+      window.removeEventListener('keydown', k);
+      opener?.focus?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+  return ref;
+}
+
+export function Drawer({ open, onClose, title, children }: { open: boolean; onClose: () => void; title: ReactNode; children: ReactNode }) {
+  const ref = useDialog(open, onClose);
   if (!open) return null;
   return (
     <div className="overlay" onClick={onClose}>
-      <aside className="drawer" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={typeof title === 'string' ? title : t('common.details')}>
+      <aside ref={ref} tabIndex={-1} className="drawer" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : t('common.details')}>
         <header className="drawer-head">
           <h2>{title}</h2>
           <Button variant="ghost" onClick={onClose} aria-label={t('common.close')}>
@@ -162,10 +183,11 @@ export function Drawer({ open, onClose, title, children }: { open: boolean; onCl
 }
 
 export function Modal({ open, onClose, title, children, footer }: { open: boolean; onClose: () => void; title: string; children: ReactNode; footer?: ReactNode }) {
+  const ref = useDialog(open, onClose);
   if (!open) return null;
   return (
     <div className="overlay center" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={title}>
+      <div ref={ref as RefObject<HTMLDivElement>} tabIndex={-1} className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={title}>
         <header className="drawer-head">
           <h2>{title}</h2>
         </header>
@@ -215,3 +237,39 @@ export function Json({ value }: { value: unknown }) {
 export const ENTITY_LABEL: Record<string, string> = new Proxy({} as Record<string, string>, {
   get: (_o, k) => (typeof k === 'string' ? t(`common.entity.${k}`) : undefined),
 });
+
+/**
+ * Copies text and says so. Falls back to a hidden text area where the Clipboard API is missing
+ * (plain http other than localhost); if both fail it asks the person to copy by hand.
+ */
+export function CopyButton({ text }: { text: string }) {
+  const [state, setState] = useState<'idle' | 'done' | 'failed'>('idle');
+  const copy = async () => {
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        ok = document.execCommand('copy');
+      } catch {
+        ok = false;
+      }
+      ta.remove();
+    }
+    setState(ok ? 'done' : 'failed');
+    setTimeout(() => setState('idle'), 2500);
+  };
+  return (
+    <Button size="sm" onClick={copy} aria-live="polite">
+      {state === 'done' ? t('common.copied') : state === 'failed' ? t('common.copyFailed') : t('common.copy')}
+    </Button>
+  );
+}

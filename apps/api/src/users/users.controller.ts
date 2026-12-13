@@ -1,32 +1,38 @@
-import { BadRequestException, Body, Controller, Get, Param, Patch, Post, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, NotFoundException, Param, Patch, Post, Req } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
-import { IsBoolean, IsEmail, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { AuditService } from '../audit/audit.service';
-import { AuthService } from '../auth/auth.service';
+import { AuthService, revokeAccessTokens } from '../auth/auth.service';
+import { RedisService } from '../common/redis.service';
 import { actorOf, AuthedRequest, AuthUser, CurrentUser, RequirePermission } from '../auth/auth.types';
 import { PrismaService } from '../common/prisma.service';
 
 class CreateUserDto {
   @IsEmail() email!: string;
-  @IsString() @MinLength(2) name!: string;
-  @IsString() @MinLength(10) password!: string;
-  @IsOptional() @IsBoolean() isSuperAdmin?: boolean;
+  @IsString() @MinLength(2) @MaxLength(120) name!: string;
+  @IsString() @MinLength(10) @MaxLength(72) password!: string;
 }
 class UpdateUserDto {
   @IsOptional() @IsBoolean() isActive?: boolean;
-  @IsOptional() @IsBoolean() isSuperAdmin?: boolean;
-  @IsOptional() @IsString() @MinLength(10) password?: string;
+  @IsOptional() @IsString() @MinLength(10) @MaxLength(72) password?: string;
 }
 class PasswordDto {
-  @IsString() current!: string;
-  @IsString() @MinLength(10) next!: string;
+  @IsString() @MaxLength(72) current!: string;
+  @IsString() @MinLength(10) @MaxLength(72) next!: string;
 }
+
+/*
+ * These endpoints manage Super Admin accounts only. A clinic's users are added and removed by its
+ * Clinic Admin (tenants/:id/members); a Super Admin cannot create, reset or switch off a clinic user,
+ * which would otherwise let them sign in as that user and see the clinic's data.
+ */
 
 @Controller('api/users')
 export class UsersController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly redis: RedisService,
   ) {}
 
   @Get()
@@ -42,21 +48,26 @@ export class UsersController {
   async create(@Body() dto: CreateUserDto, @Req() req: AuthedRequest) {
     const email = dto.email.toLowerCase().trim();
     if (await this.prisma.user.findUnique({ where: { email } })) throw new BadRequestException('Someone with this email already has an account.');
-    const u = await this.prisma.user.create({ data: { email, name: dto.name, isSuperAdmin: !!dto.isSuperAdmin, passwordHash: await AuthService.hashPassword(dto.password) } });
-    await this.audit.record('user.created', { actor: actorOf(req), target: email, details: { isSuperAdmin: !!dto.isSuperAdmin } });
+    const u = await this.prisma.user.create({ data: { email, name: dto.name, isSuperAdmin: true, passwordHash: await AuthService.hashPassword(dto.password) } });
+    await this.audit.record('user.created', { actor: actorOf(req), target: email, details: { isSuperAdmin: true } });
     return { id: u.id, email: u.email };
   }
 
   @Patch(':id')
   @RequirePermission('superadmin')
   async update(@Param('id') id: string, @Body() dto: UpdateUserDto, @Req() req: AuthedRequest) {
-    if (id === req.user?.id && (dto.isActive === false || dto.isSuperAdmin === false)) throw new BadRequestException("You can't demote or deactivate yourself");
+    if (id === req.user?.id && dto.isActive === false) throw new BadRequestException('You can’t switch off your own account.');
+    const target = await this.prisma.user.findUnique({ where: { id } });
+    if (!target) throw new NotFoundException('This account no longer exists. Refresh the page.');
+    if (!target.isSuperAdmin) throw new ForbiddenException('Clinic users are managed by their Clinic Admin.');
     const data: Record<string, unknown> = {};
     if (dto.isActive !== undefined) data.isActive = dto.isActive;
-    if (dto.isSuperAdmin !== undefined) data.isSuperAdmin = dto.isSuperAdmin;
     if (dto.password) data.passwordHash = await AuthService.hashPassword(dto.password);
     await this.prisma.user.update({ where: { id }, data });
-    if (dto.isActive === false || dto.password) await this.prisma.refreshToken.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date(), expiresAt: new Date() } });
+    if (dto.isActive === false || dto.password) {
+      await this.prisma.refreshToken.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date(), expiresAt: new Date() } });
+      await revokeAccessTokens(this.redis, id);
+    }
     await this.audit.record('user.updated', { actor: actorOf(req), target: id, details: { ...dto, password: dto.password ? 'changed' : undefined } });
     return { ok: true };
   }
@@ -64,11 +75,11 @@ export class UsersController {
   @Post('me/password')
   async changePassword(@CurrentUser() user: AuthUser, @Body() dto: PasswordDto, @Req() req: AuthedRequest) {
     const u = await this.prisma.user.findUniqueOrThrow({ where: { id: user.id } });
-    if (!(await bcrypt.compare(dto.current, u.passwordHash))) throw new BadRequestException('Current password is wrong');
+    if (!(await bcrypt.compare(dto.current, u.passwordHash))) throw new BadRequestException('Your current password is not correct.');
     await this.prisma.user.update({ where: { id: user.id }, data: { passwordHash: await AuthService.hashPassword(dto.next) } });
-    // End every other session (expired too, so the refresh grace window can't revive them). The current
-    // page keeps its short-lived access token and is asked to sign in again when it runs out.
+    // End every session, this page included (expired too, so the refresh grace window can't revive them).
     await this.prisma.refreshToken.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date(), expiresAt: new Date() } });
+    await revokeAccessTokens(this.redis, user.id);
     await this.audit.record('user.password_changed', { actor: actorOf(req), target: user.email });
     return { ok: true };
   }

@@ -85,6 +85,13 @@ export class ConnectionsService {
    * while the stored lists are fresh, which also saves the tenant's Clinicea call budget.
    */
   async refreshReference(tenantId: string, opts: { maxAgeMs?: number } = {}) {
+    // One refresh per clinic at a time: two "Test connection" clicks at once must not both spend the
+    // one-time full download (the second would get a 409 and its caller nothing).
+    if (!this.redis) return this.refreshReferenceLocked(tenantId, opts);
+    return this.redis.withLock(`${tenantId}:clinicea-reference`, () => this.refreshReferenceLocked(tenantId, opts), { ttlMs: 60_000, waitMs: 90_000 });
+  }
+
+  private async refreshReferenceLocked(tenantId: string, opts: { maxAgeMs?: number }) {
     const conn = await this.prisma.cliniceaConnection.findUnique({ where: { tenantId } });
     let clinics = (conn?.clinicsJson as unknown as CliniceaClinic[] | null) ?? null;
     let taxes = (conn?.taxesJson as unknown as CliniceaTax[] | null) ?? null;
@@ -118,7 +125,10 @@ export class ConnectionsService {
       return [...byId.values()];
     };
 
+    // Each list is saved as soon as it arrives: Clinicea gives the full list only once, so a failure
+    // reading the second must not throw away the first.
     clinics = await load(clinics, (s) => client.getClinicChanges(s));
+    await this.prisma.cliniceaConnection.update({ where: { tenantId }, data: { clinicsJson: clinics as unknown as Prisma.InputJsonValue } });
     taxes = await load(taxes, (s) => client.getTaxChanges(s));
     const head = clinics.find((c) => c.IsHeadOrganization) ?? clinics[0];
     await this.prisma.cliniceaConnection.update({

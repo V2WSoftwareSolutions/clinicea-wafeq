@@ -2,6 +2,12 @@ import { withLogContext } from '../common/logger';
 import { RetentionService } from './retention.service';
 import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { Worker } from 'bullmq';
+import { writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
+/** Touched by the worker's liveness check; docker-compose's worker healthcheck reads its age. */
+export const LIVENESS_FILE = join(tmpdir(), 'clinic-sync-worker-alive');
 import { env } from '../common/env';
 import { PrismaService } from '../common/prisma.service';
 import { RedisService } from '../common/redis.service';
@@ -58,9 +64,43 @@ export class WorkerService implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly inventory: InventoryService,
   ) {}
 
+  private liveness?: NodeJS.Timeout;
+
   async onApplicationBootstrap() {
-    if (env().RUN_WORKERS === 'true') this.startSyncWorker();
+    if (env().RUN_WORKERS === 'true') {
+      this.startSyncWorker();
+      this.startLiveness();
+    }
     if (env().RUN_SCHEDULERS === 'true') await this.startSchedulers();
+  }
+
+  /**
+   * Liveness for a process that serves no HTTP. Every 30 s: Redis and MySQL must answer within 10 s
+   * and the queue worker must be running. Each success touches LIVENESS_FILE (the container
+   * healthcheck reads its age). After 5 minutes without one the process exits, so Docker's restart
+   * policy starts a fresh worker instead of a hung one sitting there unnoticed.
+   */
+  private startLiveness() {
+    let lastOk = Date.now();
+    const check = async () => {
+      const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timed out after 10 s')), 10_000).unref());
+      try {
+        await Promise.race([Promise.all([this.redis.client.ping(), this.prisma.$queryRaw`SELECT 1`]), timeout]);
+        if (!this.workers.every((w) => w.isRunning())) throw new Error('queue worker stopped');
+        lastOk = Date.now();
+        await writeFile(LIVENESS_FILE, String(lastOk)).catch(() => undefined);
+      } catch (e) {
+        const down = Math.round((Date.now() - lastOk) / 1000);
+        this.log.error({ msg: `Worker liveness check failed (${down} s since the last good one): ${(e as Error).message}` });
+        if (Date.now() - lastOk > 5 * 60_000) {
+          this.log.error({ msg: 'Worker stuck for 5 minutes: exiting so it is restarted' });
+          process.exit(1);
+        }
+      }
+    };
+    void check();
+    this.liveness = setInterval(() => void check(), 30_000);
+    this.liveness.unref();
   }
 
   startSyncWorker() {
@@ -69,7 +109,7 @@ export class WorkerService implements OnApplicationBootstrap, OnModuleDestroy {
       async (job) => {
         await this.jobs.process(job.data.syncJobId as string);
       },
-      { connection: this.redis.duplicate(), concurrency: env().WORKER_CONCURRENCY },
+      { connection: this.redis.duplicate({ blocking: true }), concurrency: env().WORKER_CONCURRENCY },
     );
     w.on('failed', (job, err) => this.log.error({ msg: `Queue entry ${job?.id} crashed`, err, jobId: job?.data?.syncJobId }));
     w.on('error', (err) => this.log.error({ msg: 'Sync worker error (Redis?)', err }));
@@ -128,7 +168,7 @@ export class WorkerService implements OnApplicationBootstrap, OnModuleDestroy {
           }
         }
       },
-      { connection: this.redis.duplicate(), concurrency: 1 },
+      { connection: this.redis.duplicate({ blocking: true }), concurrency: 1 },
     );
     w.on('error', (err) => this.log.error({ msg: 'Scheduler worker error (Redis?)', err }));
     this.workers.push(w);
@@ -155,6 +195,7 @@ export class WorkerService implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async onModuleDestroy() {
+    if (this.liveness) clearInterval(this.liveness);
     await Promise.allSettled(this.workers.map((w) => w.close()));
   }
 }

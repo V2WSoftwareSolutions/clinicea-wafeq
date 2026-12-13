@@ -1,3 +1,4 @@
+import { useMyClinics } from '../lib/auth';
 import { Fragment, useState } from 'react';
 import { Alert, Card, Empty, Field, Json, PageHeader, Pager, Select } from '../components/ui';
 import { fmtDate } from '../lib/api';
@@ -24,7 +25,8 @@ export function AuditPage() {
   const [action, setAction] = useState('');
   const [page, setPage] = useState(1);
   const [open, setOpen] = useState<string | null>(null);
-  const { data: tenants } = useApi<{ id: string; name: string }[]>('/api/tenants');
+  const { data: allTenants } = useApi<{ id: string; name: string }[]>('/api/tenants');
+  const tenants = useMyClinics(allTenants, true);
   const qs = new URLSearchParams(Object.entries({ tenantId, action, page: String(page) }).filter(([, v]) => v)).toString();
   const { data, error } = useApi<{ rows: Row[]; total: number; page: number }>(`/api/audit?${qs}`);
   const names = new Map((tenants ?? []).map((c) => [c.id, c.name]));
@@ -59,7 +61,7 @@ export function AuditPage() {
             <tbody>
               {data.rows.map((r) => (
                 <Fragment key={r.id}>
-                  <tr className="clickable" onClick={() => setOpen(open === r.id ? null : r.id)}>
+                  <tr className="clickable" tabIndex={0} onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), (() => setOpen(open === r.id ? null : r.id))())} onClick={() => setOpen(open === r.id ? null : r.id)}>
                     <td className="muted small">{fmtDate(r.at)}</td>
                     <td>{r.actorEmail ? <span dir="ltr">{r.actorEmail}</span> : <span className="muted">{t('system')}</span>}</td>
                     <td title={r.action}>{actionLabel(r.action)}</td>

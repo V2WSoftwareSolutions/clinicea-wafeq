@@ -125,7 +125,8 @@ export class PurchaseEngine {
       billId = link.wafeqId;
       // A voucher that only gained a payment date is the normal "paid" path; a different amount is an edit.
       if (toFils(Number(link.amount ?? 0)) !== totalFils) {
-        throw new SyncError('CONFIGURATION', 'PURCHASE_EDITED_AFTER_SYNC', `${ref} was changed in Clinicea after its bill was booked. Adjust the Wafeq bill by hand, then retry.`);
+        const inWafeq = toFils((await ctx.wafeq.getBill(link.wafeqId))?.amount ?? 0);
+        await this.acceptHandAdjustment(link.id, inWafeq, totalFils, `${ref} was changed in Clinicea after its bill was booked (now ${fromFils(totalFils).toFixed(2)}, Wafeq bill ${fromFils(inWafeq).toFixed(2)}). Change the Wafeq bill to ${fromFils(totalFils).toFixed(2)}, then click Retry.`);
       }
       summary = 'Bill already in Wafeq';
     } else {
@@ -220,7 +221,8 @@ export class PurchaseEngine {
     const link = await this.link(ctx, 'DEBIT_NOTE', v.ID);
     if (link) {
       if (toFils(Number(link.amount ?? 0)) !== totalFils) {
-        throw new SyncError('CONFIGURATION', 'PURCHASE_EDITED_AFTER_SYNC', `${ref} was changed in Clinicea after its debit note was booked. Adjust it in Wafeq by hand, then retry.`);
+        const inWafeq = toFils((link.externalId ? await ctx.wafeq.findDebitNote(link.externalId) : null)?.amount ?? 0);
+        await this.acceptHandAdjustment(link.id, inWafeq, totalFils, `${ref} was changed in Clinicea after its debit note was booked (now ${fromFils(totalFils).toFixed(2)}, Wafeq ${fromFils(inWafeq).toFixed(2)}). Change the Wafeq debit note to ${fromFils(totalFils).toFixed(2)}, then click Retry.`);
       }
       const refund = isPaid(v) ? await this.refundDebitNote(ctx, v, link.wafeqId, link.contactWafeqId, totalFils, link.clinicId ?? undefined) : '';
       return { status: 'SUCCEEDED', summary: `Debit note already in Wafeq${refund}`, reference: ref, wafeqRef: link.wafeqId };
@@ -302,6 +304,9 @@ export class PurchaseEngine {
   private async deleteVoucher(ctx: SyncContext, v: CliniceaVoucher, ref: string): Promise<Outcome> {
     const links = await this.prisma.externalLink.findMany({ where: { tenantId: ctx.tenantId, cliniceaId: v.ID, entityType: { in: ['EXPENSE', 'BILL', 'DEBIT_NOTE', 'BILL_PAYMENT'] }, NOT: { wafeqStatus: 'DELETED' } } });
     if (!links.length) return { status: 'SKIPPED', summary: 'Deleted in Clinicea before it reached Wafeq', reference: ref };
+    // Payments first: Wafeq will not delete a bill or debit note that still has a payment on it.
+    const order = ['BILL_PAYMENT', 'EXPENSE', 'BILL', 'DEBIT_NOTE'];
+    links.sort((a, b) => order.indexOf(a.entityType) - order.indexOf(b.entityType));
     for (const l of links) {
       try {
         const k = this.key(ctx, 'delete', l.entityType, v.ID);
@@ -310,7 +315,7 @@ export class PurchaseEngine {
         else if (l.entityType === 'DEBIT_NOTE') await ctx.wafeq.deleteDebitNote(l.wafeqId, k);
         else await ctx.wafeq.deletePayment(l.wafeqId, k);
       } catch (e) {
-        throw new SyncError('CONFIGURATION', 'PURCHASE_DELETE_REFUSED', `${ref} was deleted in Clinicea, but Wafeq refused to delete ${l.entityType.toLowerCase().replace('_', ' ')} ${l.reference ?? l.wafeqId}: ${(e as Error).message}. Void it in Wafeq by hand.`);
+        throw new SyncError('BUSINESS', 'PURCHASE_DELETE_REFUSED', `${ref} was deleted in Clinicea, but Wafeq refused to delete ${l.entityType.toLowerCase().replace('_', ' ')} ${l.reference ?? l.wafeqId}: ${(e as Error).message}. Void it in Wafeq by hand.`);
       }
       step(ctx, `wafeq.delete(${l.entityType})`, { id: l.wafeqId });
       await this.prisma.externalLink.update({ where: { id: l.id }, data: { wafeqStatus: 'DELETED', lastSyncedAt: new Date() } });
@@ -330,6 +335,7 @@ export class PurchaseEngine {
     let txs: CliniceaStockTransaction[] = [];
     try {
       txs = await ctx.clinicea.getStockTransactions(since);
+      if ((txs as { truncated?: boolean }).truncated) ctx.warnings.push('STOCK_LINES_TRUNCATED');
     } catch (e) {
       if ((e as SyncError).errorClass === 'RATE_LIMITED') throw e;
       ctx.warnings.push('STOCK_LINES_UNAVAILABLE');
@@ -371,6 +377,16 @@ export class PurchaseEngine {
 
   private key(ctx: SyncContext, ...parts: string[]) {
     return this.crypto.idempotencyKey(ctx.tenantId, ...parts);
+  }
+
+  /**
+   * A voucher whose amount changed after its Wafeq document was booked. Wafeq documents are corrected
+   * by hand; once the Wafeq total matches Clinicea's, record that and carry on (e.g. book the payment),
+   * so Retry works instead of comparing against the old amount for ever.
+   */
+  private async acceptHandAdjustment(linkId: string, wafeqFils: number, cliniceaFils: number, message: string) {
+    if (wafeqFils !== cliniceaFils) throw new SyncError('BUSINESS', 'PURCHASE_EDITED_AFTER_SYNC', message);
+    await this.prisma.externalLink.update({ where: { id: linkId }, data: { amount: fromFils(cliniceaFils) } });
   }
 
   private link(ctx: SyncContext, entityType: LinkType, cliniceaId: string) {

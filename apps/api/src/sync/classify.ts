@@ -198,3 +198,8 @@ export function refundAllocations(p: CliniceaPayment) {
   for (const a of lines) if (a.BillingID) net.set(a.BillingID, (net.get(a.BillingID) ?? 0) + toFilsLocal(a.PaidAmt));
   return [...net].filter(([, f]) => f !== 0).map(([billId, f]) => ({ billId, fils: Math.abs(f) }));
 }
+
+/** The change feed flags a deleted bill with IsDeleted or DataStatus 3. */
+export function isDeletedBill(b: { IsDeleted?: boolean | null; DataStatus?: number | null }): boolean {
+  return b.IsDeleted === true || b.DataStatus === 3;
+}

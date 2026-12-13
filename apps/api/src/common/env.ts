@@ -17,9 +17,9 @@ const schema = z.object({
   /** Bearer token for /metrics. Unset = /metrics is disabled. */
   METRICS_TOKEN: z.string().min(16).optional(),
   /** Webhook payloads (may contain patient data) are erased after this many days. */
-  DATA_RETENTION_DAYS: z.coerce.number().default(90),
+  DATA_RETENTION_DAYS: z.coerce.number().int().min(7).default(90),
   /** Finished (succeeded/skipped) job history is deleted after this many days. Failed/dead jobs are kept. */
-  JOB_RETENTION_DAYS: z.coerce.number().default(180),
+  JOB_RETENTION_DAYS: z.coerce.number().int().min(30).default(180),
   /** Failed sign-ins per e-mail before a 15-minute lock. */
   LOGIN_MAX_FAILURES: z.coerce.number().default(5),
   ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().default(900),
@@ -32,7 +32,7 @@ const schema = z.object({
   /** Run BullMQ workers and schedulers inside the API process (simple deployments). */
   RUN_WORKERS: z.enum(['true', 'false']).default('true'),
   RUN_SCHEDULERS: z.enum(['true', 'false']).default('true'),
-  WORKER_CONCURRENCY: z.coerce.number().default(4),
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(4),
   /** Per-tenant budgets, kept below the vendors' published limits. */
   CLINICEA_PER_MINUTE: z.coerce.number().default(15),
   CLINICEA_PER_HOUR: z.coerce.number().default(250),

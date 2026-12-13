@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
 import { Badge, Card, Empty, ENTITY_LABEL, PageHeader, Stat } from '../components/ui';
 import { fmtDate, timeAgo } from '../lib/api';
+import { useMyClinics } from '../lib/auth';
 import { useApi } from '../lib/hooks';
 import { useT } from '../i18n';
 
@@ -29,7 +30,8 @@ interface TenantRow {
 export function OverviewPage() {
   const t = useT('overview');
   const { data: d, error } = useApi<Dashboard>('/api/dashboard', { refreshMs: 15000 });
-  const { data: tenants } = useApi<TenantRow[]>('/api/tenants', { refreshMs: 30000 });
+  const { data: allTenants } = useApi<TenantRow[]>('/api/tenants', { refreshMs: 30000 });
+  const tenants = useMyClinics(allTenants);
   if (error) return <Card>{error}</Card>;
   if (!d) return <div className="muted">{t('common.loading')}</div>;
   const problems = d.jobs.failed + d.jobs.dead;

@@ -54,6 +54,9 @@ async function doCall<T>(c: HttpCall): Promise<HttpResult<T>> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), env().HTTP_TIMEOUT_MS);
   let res: Response;
+  let text: string;
+  // The timeout covers the whole call, body included: a server that sends headers and then stalls
+  // must not hold a worker slot for ever.
   try {
     res = await fetch(c.url, {
       method: c.method,
@@ -61,6 +64,7 @@ async function doCall<T>(c: HttpCall): Promise<HttpResult<T>> {
       body: c.body !== undefined ? JSON.stringify(c.body) : undefined,
       signal: ctrl.signal,
     });
+    text = await res.text();
   } catch (e) {
     const msg = (e as Error).name === 'AbortError' ? 'timed out' : (e as Error).message;
     throw new SyncError('TRANSIENT', `${c.vendor.toUpperCase()}_UNREACHABLE`, `${c.vendor} ${c.method} ${redact(path(c.url))} ${msg}`);
@@ -68,7 +72,6 @@ async function doCall<T>(c: HttpCall): Promise<HttpResult<T>> {
     clearTimeout(timer);
   }
 
-  const text = await res.text();
   let data: unknown = null;
   if (text) {
     try {

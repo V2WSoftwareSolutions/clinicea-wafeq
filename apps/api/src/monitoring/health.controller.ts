@@ -53,7 +53,14 @@ export class HealthController {
         this.prisma.wafeqConnection.findMany({ where: { status: 'ERROR' }, select: { tenantId: true } }),
       ]),
     ]);
-    const circuits = await this.redis.client.keys('circuit:*'); // few keys, only while a tenant is paused
+    // SCAN, not KEYS: KEYS blocks Redis while it walks every key (BullMQ's included).
+    const circuits: string[] = [];
+    let cursor = '0';
+    do {
+      const [next, batch] = await this.redis.client.scan(cursor, 'MATCH', 'circuit:*', 'COUNT', 500);
+      cursor = next;
+      circuits.push(...batch);
+    } while (cursor !== '0');
     const lines = [
       '# HELP cw_queue_entries BullMQ entries by state',
       '# TYPE cw_queue_entries gauge',

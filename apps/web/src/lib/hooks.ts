@@ -26,11 +26,27 @@ export function useApi<T>(path: string | null, opts: { refreshMs?: number } = {}
   }, [path]);
 
   useEffect(() => {
+    // Nothing to show (e.g. a drawer closed): forget the old record, so the next one never opens
+    // with the previous record's details and buttons for a moment.
+    if (!path) {
+      seq.current++;
+      setData(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     load();
     if (!opts.refreshMs) return;
-    const t = setInterval(load, opts.refreshMs);
-    return () => clearInterval(t);
-  }, [load, opts.refreshMs]);
+    // Polling pauses while the browser tab is hidden (no wasted calls, and an idle tab does not keep
+    // the session alive forever) and catches up as soon as it is shown again.
+    const t = setInterval(() => !document.hidden && load(), opts.refreshMs);
+    const onShow = () => !document.hidden && load();
+    document.addEventListener('visibilitychange', onShow);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', onShow);
+    };
+  }, [load, path, opts.refreshMs]);
 
   return { data, error, loading, reload: load, setData };
 }

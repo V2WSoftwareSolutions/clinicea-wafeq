@@ -27,20 +27,12 @@ export class InvoiceSync {
         await this.credits.applyExchangeCredit(ctx, bill, existing.wafeqId);
         return { status: 'SUCCEEDED', summary: 'Already in Wafeq, no financial change', reference: bill.InvoiceNo, wafeqRef: existing.wafeqId };
       }
+      // An edit that makes the bill shared is held too, not posted to one party.
+      holdSharedBill(bill);
       return this.handleEdit(ctx, bill, existing, hash);
     }
 
-    // Insurance / corporate bill with a patient share (e.g. 2,000 insurer + 500 patient): one invoice to
-    // the bill-to party would overstate what the insurer owes. Held for review until the split is built.
-    const insurerFils = toFils(bill.BillInsuranceTotalAmount ?? 0);
-    const patientFils = toFils(bill.BillPatientTotalAmount ?? 0);
-    if (insurerFils > 0 && patientFils > 0) {
-      throw new SyncError(
-        'BUSINESS',
-        'INSURANCE_SPLIT_NEEDS_REVIEW',
-        `Bill ${bill.InvoiceNo} is shared: ${fmt(insurerFils)} from ${bill.BillToName || 'the insurer'} and ${fmt(patientFils)} from the patient. Shared bills are not posted automatically yet; book it in Wafeq by hand, then mark this job resolved.`,
-      );
-    }
+    holdSharedBill(bill);
 
     const built = buildLines(bill, ctx.mappings, ctx.country);
     if ((bill.BillItems ?? []).some((i) => usesDefaultIncome(ctx.mappings, i))) ctx.warnings.push('DEFAULT_INCOME_ACCOUNT_USED');
@@ -144,6 +136,11 @@ export class InvoiceSync {
       this.links.key(ctx, 'reissue-invoice', bill.ID, String(n)),
     );
     fresh = await this.validateAndFinalize(ctx, fresh, built, bill);
+    // The old invoice was usually already paid, so most of the full credit note is left open. Use it on
+    // the new invoice (the money the patient already paid covers the corrected bill), as for an
+    // exchange; otherwise the new invoice shows as unpaid next to an open credit note.
+    if (fresh.status !== 'DRAFT') await this.credits.apply(ctx, fresh.id, cn.id, cn.cnId, date);
+    else ctx.warnings.push(`New invoice ${fresh.invoice_number} is a draft (totals to check), so credit note ${cn.number} was not applied to it yet.`);
     // Keep the replaced invoice visible (reconciliation, audit) under its own link.
     await this.links.save(ctx, 'INVOICE', `${bill.ID}:superseded${n}`, { id: inv.id, external_id: inv.external_id, status: 'SUPERSEDED' }, {
       sourceHash: link.sourceHash ?? undefined,
@@ -156,5 +153,21 @@ export class InvoiceSync {
     });
     await this.links.mark(link.id, { wafeqId: fresh.id, externalId: `${ext.bill(bill.ID)}-r${n}`, sourceHash: hash, amount: fromFils(built.totalFils), taxAmount: fromFils(built.taxFils), reference: fresh.invoice_number, wafeqStatus: fresh.status });
     return { status: 'SUCCEEDED', summary: `Invoice re-issued as ${fresh.invoice_number}`, reference: bill.InvoiceNo, wafeqRef: fresh.id };
+  }
+}
+
+/**
+ * Insurance / corporate bill with a patient share (e.g. 2,000 insurer + 500 patient): one invoice to
+ * the bill-to party would overstate what the insurer owes. Held for review until the split is built.
+ */
+function holdSharedBill(bill: CliniceaBill) {
+  const insurerFils = toFils(bill.BillInsuranceTotalAmount ?? 0);
+  const patientFils = toFils(bill.BillPatientTotalAmount ?? 0);
+  if (insurerFils > 0 && patientFils > 0) {
+    throw new SyncError(
+      'BUSINESS',
+      'INSURANCE_SPLIT_NEEDS_REVIEW',
+      `Bill ${bill.InvoiceNo} is shared: ${fmt(insurerFils)} from ${bill.BillToName || 'the insurer'} and ${fmt(patientFils)} from the patient. Shared bills are not posted automatically yet; book it in Wafeq by hand, then mark this job resolved.`,
+    );
   }
 }

@@ -10,16 +10,26 @@ import { JobsService } from './jobs.service';
 import { voucherHash } from './purchases';
 
 /** Each new window starts this much before the last one ended (clock skew, late commits in Clinicea). */
-export const OVERLAP_MS = 5 * 60_000;
+/**
+ * Each poll re-reads this far back. Longer than the time Clinicea's API can lag its own webhooks
+ * (the catch-up waits), so a change stamped earlier but published late is still read. Re-read rows
+ * cost nothing: unchanged ones are recognised by their hash and not queued again.
+ */
+export const OVERLAP_MS = 10 * 60_000;
+/**
+ * The sync start date is a clinic-local day; Clinicea's change times are UTC. Start reading this much
+ * before UTC midnight, so the start date's early-morning records in zones ahead of UTC (00:00-03:59 in
+ * Dubai) are read too. Records dated before the start date are still skipped by the sync itself.
+ */
+export const START_MARGIN_MS = 14 * 3600_000;
 /** Pages read per feed per run; a longer catch-up continues on the next run from the saved page. */
 const PAGES_PER_RUN = 20;
 const PAGE_SIZE = CLINICEA_PAGE_SIZE;
 export const REFUND_DELAY_MS = 60_000;
 
 /** Clinicea marks a deleted bill IsDeleted = true and DataStatus = 3 in the v3 bills feed. */
-export function isDeletedBill(b: Pick<CliniceaBill, 'IsDeleted' | 'DataStatus'>): boolean {
-  return b.IsDeleted === true || b.DataStatus === 3;
-}
+export { isDeletedBill } from './classify';
+import { isDeletedBill } from './classify';
 
 function parseClinicea(d: string | undefined): Date | null {
   if (!d) return null;
@@ -98,7 +108,7 @@ export class PollingService {
 
   async pollTenant(tenantId: string) {
     const tenant = await this.prisma.tenant.findUniqueOrThrow({ where: { id: tenantId }, include: { settings: true } });
-    const start = tenant.settings?.syncStartDate ?? new Date(Date.now() - 86400_000);
+    const start = new Date((tenant.settings?.syncStartDate ?? new Date(Date.now() - 86400_000)).getTime() - START_MARGIN_MS);
     const client = await this.connections.clinicea(tenantId);
     const result = { bills: 0, deleted: 0, payments: 0, vouchers: 0, stock: 0, queued: 0, complete: true, failed: [] as { feed: string; error: string }[] };
     const failed = result.failed;
@@ -112,11 +122,13 @@ export class PollingService {
       if (deleted) {
         result.deleted++;
         // Deleted before it ever reached Wafeq: nothing to undo, no job (and no Clinicea call) needed.
-        const link = await this.prisma.externalLink.findUnique({ where: { tenantId_entityType_cliniceaId: { tenantId, entityType: 'INVOICE', cliniceaId: b.ID } } });
-        if (!link || link.wafeqStatus === 'DELETED') return parseClinicea(b.ModifiedDatetime);
+        // Returns and write-offs are in Wafeq as credit notes (not invoices): those must not be dropped.
+        const link = await this.prisma.externalLink.findFirst({ where: { tenantId, cliniceaId: { in: [b.ID, `${b.ID}:writeoff`] }, entityType: { in: ['INVOICE', 'CREDIT_NOTE'] }, NOT: { wafeqStatus: 'DELETED' } } });
+        if (!link) return parseClinicea(b.ModifiedDatetime);
       }
       if (await this.changed(tenantId, 'BILL', b.ID, billFinancialHash(b), b.BillStatus, deleted)) {
-        await this.jobs.enqueue(tenantId, 'BILL', b.ID, 'POLL', { reference: b.InvoiceNo });
+        // The feed's deleted flag is the confirmation runBill needs before it reverses anything.
+        await this.jobs.enqueue(tenantId, 'BILL', b.ID, 'POLL', { reference: b.InvoiceNo, ...(deleted ? { context: { deleted: true } } : {}) });
         result.queued++;
       }
       return parseClinicea(b.ModifiedDatetime);
@@ -232,6 +244,16 @@ export class PollingService {
   }
 
   /** A record needs a job if it was never synced or its financial content or status changed. */
+  /**
+   * The sync start date moved earlier: read the feeds again from the new date (the bookmarks are past
+   * it) and re-run what was skipped for being before the old date.
+   */
+  async startDateMovedEarlier(tenantId: string, newStart: Date) {
+    const from = new Date(newStart.getTime() - START_MARGIN_MS);
+    await this.prisma.syncCursor.updateMany({ where: { tenantId, cursor: { gt: from } }, data: { cursor: from, pendingSince: null, pendingMax: null, resumePage: 1 } });
+    return this.jobs.retrySkipped(tenantId, 'before the sync start date');
+  }
+
   private async changed(tenantId: string, kind: 'BILL' | 'PAYMENT', id: string, hash: string, status: string | undefined, deleted: boolean | undefined) {
     const snap = await this.prisma.sourceSnapshot.findUnique({ where: { tenantId_kind_cliniceaId: { tenantId, kind, cliniceaId: id } } });
     if (!snap) return true;
@@ -244,6 +266,9 @@ export class PollingService {
     if ((status ?? '') !== rawStatus) return true;
     // Snapshot exists and matches: was it actually synced (or deliberately skipped)?
     const live = await this.prisma.syncJob.findFirst({ where: { tenantId, entity: kind, cliniceaId: id }, orderBy: { createdAt: 'desc' } });
-    return !live || live.status === 'DEAD';
+    if (live) return live.status === 'DEAD';
+    // No job any more (old finished jobs are removed by retention): it is synced if it has a link.
+    const link = await this.prisma.externalLink.findFirst({ where: { tenantId, entityType: kind === 'BILL' ? 'INVOICE' : 'PAYMENT', cliniceaId: id }, select: { id: true } });
+    return !link;
   }
 }

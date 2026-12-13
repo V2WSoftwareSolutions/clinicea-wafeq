@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { SyncError } from '../common/errors';
 import { env } from '../common/env';
 import { RateLimiterService } from '../common/rate-limiter.service';
@@ -116,8 +117,10 @@ export class CliniceaClient {
         throw e;
       }
       out.push(...(rows ?? []));
-      if (!rows || rows.length < CLINICEA_PAGE_SIZE) break;
+      if (!rows || rows.length < CLINICEA_PAGE_SIZE) return out;
     }
+    // Never silent: the caller gets the first 50 pages, and the log says the rest was not read.
+    new Logger('Clinicea').warn({ msg: `${path}: stopped after 50 pages (${out.length} rows); the rest was not read in this call` });
     return out;
   }
 
@@ -184,8 +187,9 @@ export class CliniceaClient {
     for (let page = 1; page <= maxPages; page++) {
       const rows = (await this.get<CliniceaStockTransaction[]>('/api/v3/stockMovement/getTransactions', { lastSyncDTime: cliniceaDate(since), pageNo: page, pageSize: CLINICEA_PAGE_SIZE })) ?? [];
       out.push(...rows);
-      if (rows.length < CLINICEA_PAGE_SIZE) break;
+      if (rows.length < CLINICEA_PAGE_SIZE) return out;
     }
-    return out;
+    // More movements than were read: say so (the caller adds a warning to the job).
+    return Object.assign(out, { truncated: true as const });
   }
 }

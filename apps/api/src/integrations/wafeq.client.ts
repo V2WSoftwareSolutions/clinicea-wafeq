@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { SyncError } from '../common/errors';
 import { env } from '../common/env';
 import { RateLimiterService } from '../common/rate-limiter.service';
@@ -257,6 +258,7 @@ export class WafeqClient {
       out.push(...(page.data?.results ?? []));
       n++;
     }
+    if (page.data?.next) new Logger('Wafeq').warn({ msg: `${path}: stopped after ${maxPages} pages (${out.length} rows); totals built from this list are incomplete` });
     return out;
   }
 

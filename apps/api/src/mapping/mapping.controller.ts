@@ -4,6 +4,7 @@ import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsNumber, IsOptional, IsString,
 import { AuditService } from '../audit/audit.service';
 import { actorOf, AuthedRequest, RequirePermission } from '../auth/auth.types';
 import { MappingService } from './mapping.service';
+import { JobsService } from '../sync/jobs.service';
 import { PLACES_OF_SUPPLY } from '../sync/transform';
 
 class ClinicRow {
@@ -52,6 +53,7 @@ export class MappingController {
   constructor(
     private readonly mappings: MappingService,
     private readonly audit: AuditService,
+    private readonly jobs: JobsService,
   ) {}
 
   @Get('mappings')
@@ -66,7 +68,12 @@ export class MappingController {
   async put(@Param('tenantId') tenantId: string, @Body() dto: MappingsDto, @Req() req: AuthedRequest) {
     const saved = await this.mappings.replace(tenantId, dto);
     await this.audit.record('mappings.updated', { tenantId, actor: actorOf(req), details: dto });
-    return saved;
+    // Items that failed only because something was not mapped are tried again now, instead of waiting
+    // for someone to find them and click Retry. (Any still unmapped simply fail again with the reason.)
+    const retried = await this.jobs.retryMany([tenantId], { tenantId, errorClass: 'CONFIGURATION' }, actorOf(req)).catch(() => ({ retried: 0 }));
+    // A clinic switched (back) on: send the records skipped while it was excluded.
+    for (const c of dto.clinics ?? []) if (c.enabled !== false) await this.jobs.retrySkipped(tenantId, `Clinic "${c.clinicName}" is excluded from sync`).catch(() => 0);
+    return { ...saved, retried: retried.retried };
   }
 
   /** Live dropdown values from Wafeq (no hardcoded IDs). */

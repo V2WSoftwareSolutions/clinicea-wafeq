@@ -1,13 +1,20 @@
 import { BadRequestException, Body, Controller, Get, NotFoundException, Param, Post, Query, Req } from '@nestjs/common';
-import { IsIn, IsOptional, IsString, Length } from 'class-validator';
+import { IsIn, IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
 import { accessibleTenantIds, actorOf, AuthedRequest, AuthUser, CurrentUser, RequirePermission } from '../auth/auth.types';
 import { PrismaService } from '../common/prisma.service';
 import { JobsService } from '../sync/jobs.service';
+
+const JOB_ENTITIES = ['BILL', 'PAYMENT', 'DELETED_BILL', 'VOUCHER'];
 
 class BulkRetryDto {
   @IsOptional() @IsString() tenantId?: string;
   @IsOptional() @IsIn(['FAILED', 'DEAD', 'WAITING_DEPENDENCY']) status?: string;
   @IsOptional() @IsString() errorCode?: string;
+  /** The Sync monitor's other filters, so "Retry all" retries exactly what the list shows. */
+  @IsOptional() @IsIn(JOB_ENTITIES) entity?: string;
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) from?: string;
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) to?: string;
+  @IsOptional() @IsString() @MaxLength(100) q?: string;
 }
 
 class DismissDto {
@@ -95,7 +102,7 @@ export class MonitoringController {
       const s = status.split(',').filter((x) => ['PENDING', 'RUNNING', 'WAITING_DEPENDENCY', 'SUCCEEDED', 'SKIPPED', 'FAILED', 'DEAD'].includes(x));
       if (s.length) where.status = { in: s };
     }
-    if (entity && ['BILL', 'PAYMENT', 'DELETED_BILL'].includes(entity)) where.entity = entity;
+    if (entity && JOB_ENTITIES.includes(entity)) where.entity = entity;
     const created: Record<string, Date> = {};
     if (from) created.gte = new Date(from + 'T00:00:00Z');
     if (to) created.lte = new Date(to + 'T23:59:59Z');

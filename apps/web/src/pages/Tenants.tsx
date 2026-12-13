@@ -67,7 +67,7 @@ export function TenantsPage() {
               </thead>
               <tbody>
                 {data.map((row) => (
-                  <tr key={row.id} className="clickable" onClick={() => nav(`/tenants/${row.id}`)}>
+                  <tr key={row.id} className="clickable" tabIndex={0} onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), (() => nav(`/tenants/${row.id}`))())} onClick={() => nav(`/tenants/${row.id}`)}>
                     <td>
                       <Link to={`/tenants/${row.id}`} onClick={(e) => e.stopPropagation()}>
                         {row.name}

@@ -194,7 +194,7 @@ td.mono { white-space: nowrap; }
 .segmented button.on { background: var(--panel); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
 
 /* ---------- surfaces ---------- */
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--lift); }
+.card { min-width: 0; overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--lift); }
 .card-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--line-2); gap: 12px; flex-wrap: wrap; }
 .card-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .card-body { padding: 18px; }
@@ -398,3 +398,17 @@ details.more > summary::before { content: ''; width: 0; height: 0; border-block:
 details.more[open] > summary::before { transform: rotate(90deg); }
 details.more > .stack { margin-top: 14px; }
 .suggested { box-shadow: 0 0 0 2px var(--saffron-soft); border-color: var(--saffron) !important; }
+
+/* Visible to screen readers only (accessible names for icon-only or unlabelled controls). */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+tr.clickable:focus-visible { outline: 2px solid var(--accent, #1f6f5c); outline-offset: -2px; }

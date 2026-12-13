@@ -199,7 +199,7 @@ export class ReconciliationService {
       const closingIssues: string[] = [];
       if (existing?.closingBills !== null && existing?.closingBills !== undefined && Math.abs(toFils(existing.closingBills) - a.bills) > tol) closingIssues.push('bills');
       if (existing?.closingPayments !== null && existing?.closingPayments !== undefined && Math.abs(toFils(existing.closingPayments) - a.payments) > tol) closingIssues.push('payments');
-      if (existing?.closingRefunds !== null && existing?.closingRefunds !== undefined && Math.abs(toFils(existing.closingRefunds) - a.returns) > tol) closingIssues.push('refunds');
+      if (existing?.closingRefunds !== null && existing?.closingRefunds !== undefined && Math.abs(toFils(existing.closingRefunds) - a.refunds) > tol) closingIssues.push('refunds');
       const status = Object.values(diffs).some((d) => Math.abs(d) > tol) ? 'MISMATCH' : closingIssues.length ? 'CLOSING_MISMATCH' : 'MATCHED';
       const data = {
         cliniceaBills: fromFils(a.bills),

@@ -25,9 +25,9 @@ class CreateTenantDto {
 
 class UpdateTenantDto {
   @IsOptional() @IsString() @MinLength(2) @MaxLength(120) name?: string;
-  @IsOptional() @IsString() @MaxLength(200) legalName?: string;
+  @IsOptional() @IsString() @MaxLength(200) legalName?: string | null;
   @IsOptional() @Matches(/^(\d{15})?$/, { message: 'UAE TRN is 15 digits' }) trn?: string;
-  @IsOptional() @IsEmail() contactEmail?: string;
+  @IsOptional() @IsEmail() contactEmail?: string | null;
   @IsOptional() @IsString() timezone?: string;
   @IsOptional() @Matches(/^[A-Z]{2}$/, { message: 'country must be a two-letter ISO code such as AE or SA' }) country?: string;
 }
@@ -66,8 +66,8 @@ class OrgDto {
 
 class MemberDto {
   @IsEmail() email!: string;
-  @IsOptional() @IsString() @MinLength(2) name?: string;
-  @IsOptional() @IsString() @MinLength(10) password?: string;
+  @IsOptional() @IsString() @MinLength(2) @MaxLength(120) name?: string;
+  @IsOptional() @IsString() @MinLength(10) @MaxLength(72) password?: string;
   @IsIn(['TENANT_ADMIN', 'SUPPORT']) role!: 'TENANT_ADMIN' | 'SUPPORT';
 }
 
@@ -113,6 +113,7 @@ export class TenantsController {
       clinicea: t.clinicea?.status ?? 'NOT_CONFIGURED',
       wafeq: t.wafeq?.status ?? 'NOT_CONFIGURED',
       wafeqOrganization: t.wafeq?.organizationName ?? null,
+      currency: t.currency,
       pending: member.has(t.id) ? counts.filter((c) => c.tenantId === t.id && ['PENDING', 'RUNNING', 'WAITING_DEPENDENCY'].includes(c.status)).reduce((s, c) => s + c._count, 0) : null,
       failed: member.has(t.id) ? counts.filter((c) => c.tenantId === t.id && ['FAILED', 'DEAD'].includes(c.status)).reduce((s, c) => s + c._count, 0) : null,
       lastSuccessAt: member.has(t.id) ? (last.find((l) => l.tenantId === t.id)?._max.finishedAt ?? null) : null,
@@ -135,7 +136,9 @@ export class TenantsController {
   async get(@Param('tenantId') tenantId: string) {
     const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, include: { settings: true } });
     if (!t) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
-    return { ...t, connections: await this.connections.view(tenantId) };
+    // Whether a Clinic Admin exists (not who): a Super Admin may add one only to a clinic without one.
+    const hasClinicAdmin = (await this.prisma.tenantUser.count({ where: { tenantId, role: 'TENANT_ADMIN' } })) > 0;
+    return { ...t, hasClinicAdmin, connections: await this.connections.view(tenantId) };
   }
 
   @Patch(':tenantId')
@@ -196,7 +199,12 @@ export class TenantsController {
     };
     const s = await this.prisma.tenantSettings.upsert({ where: { tenantId }, create: { tenantId, ...data }, update: data });
     await this.audit.record('tenant.settings_changed', { tenantId, actor: actorOf(req), details: dto });
-    return s;
+    // An earlier start date: read back to it and send what was skipped for being too old.
+    let requeued = 0;
+    if (data.syncStartDate && current?.syncStartDate && data.syncStartDate < current.syncStartDate) {
+      requeued = await this.polling.startDateMovedEarlier(tenantId, data.syncStartDate).catch(() => 0);
+    }
+    return { ...s, requeued };
   }
 
   @Get(':tenantId/readiness')
@@ -323,7 +331,14 @@ export class TenantsController {
   async addMember(@Param('tenantId') tenantId: string, @Body() dto: MemberDto, @Req() req: AuthedRequest) {
     const actor = req.user as AuthUser;
     // A Super Admin who is not this clinic's admin can only hand the clinic to a Clinic Admin.
-    if (!can(actor, tenantId, 'people') && dto.role !== 'TENANT_ADMIN') throw new ForbiddenException('A Super Admin can add Clinic Admins only.');
+    if (!can(actor, tenantId, 'people')) {
+      if (dto.role !== 'TENANT_ADMIN') throw new ForbiddenException('A Super Admin can add Clinic Admins only.');
+      // Only to hand a new clinic over. Afterwards its Clinic Admin decides who has access, so a Super
+      // Admin cannot give themselves a second account inside a clinic that is already running.
+      if (await this.prisma.tenantUser.count({ where: { tenantId, role: 'TENANT_ADMIN' } })) {
+        throw new ForbiddenException('This clinic already has a Clinic Admin, who adds and removes its users.');
+      }
+    }
     const email = dto.email.toLowerCase().trim();
     let user = await this.prisma.user.findUnique({ where: { email } });
     // Super Admins reach every clinic's configuration already; membership would also show them its data.
@@ -332,6 +347,8 @@ export class TenantsController {
       if (!dto.password || !dto.name) throw new BadRequestException('This person is new to Clinic Sync. Enter their name and an initial password of at least 10 characters.');
       user = await this.prisma.user.create({ data: { email, name: dto.name, passwordHash: await AuthService.hashPassword(dto.password) } });
     }
+    const existing = await this.prisma.tenantUser.findUnique({ where: { tenantId_userId: { tenantId, userId: user.id } } });
+    if (existing?.role === 'TENANT_ADMIN' && dto.role !== 'TENANT_ADMIN') await this.keepOneClinicAdmin(tenantId, user.id);
     await this.prisma.tenantUser.upsert({
       where: { tenantId_userId: { tenantId, userId: user.id } },
       create: { tenantId, userId: user.id, role: dto.role },
@@ -341,10 +358,17 @@ export class TenantsController {
     return { userId: user.id, email, role: dto.role };
   }
 
+  /** A clinic must keep at least one Clinic Admin, or nobody could manage it. */
+  private async keepOneClinicAdmin(tenantId: string, leavingUserId: string) {
+    const admins = await this.prisma.tenantUser.findMany({ where: { tenantId, role: 'TENANT_ADMIN' }, select: { userId: true } });
+    if (admins.length === 1 && admins[0]!.userId === leavingUserId) throw new BadRequestException('A clinic needs at least one Clinic Admin. Make someone else Clinic Admin first.');
+  }
+
   @Delete(':tenantId/members/:userId')
   @RequirePermission('people')
   async removeMember(@Param('tenantId') tenantId: string, @Param('userId') userId: string, @Req() req: AuthedRequest) {
-    if (userId === req.user?.id) throw new BadRequestException("You can't remove yourself");
+    if (userId === req.user?.id) throw new BadRequestException('You can’t remove yourself.');
+    await this.keepOneClinicAdmin(tenantId, userId);
     await this.prisma.tenantUser.deleteMany({ where: { tenantId, userId } });
     await this.audit.record('tenant.member_removed', { tenantId, actor: actorOf(req), target: userId });
     return { ok: true };
@@ -357,21 +381,30 @@ export class TenantsController {
  * they can be corrected in Wafeq by hand (reconciliation will also flag those days).
  */
 export async function redateSnapshots(prisma: PrismaService, tenantId: string, timezone: string) {
-  const snaps = await prisma.sourceSnapshot.findMany({ where: { tenantId } });
   const day = (d: Date | null) => d?.toISOString().slice(0, 10) ?? null;
   let changed = 0;
   const moved: { cliniceaId: string; kind: string; reference: string | null; from: string | null; to: string | null }[] = [];
-  for (const s of snaps) {
-    const d = snapshotDates(s.kind, s.docType, (s.raw ?? {}) as Record<string, unknown>, timezone);
-    if (day(d.docDate) === day(s.docDate) && day(d.reversalDate) === day(s.reversalDate)) continue;
-    await prisma.sourceSnapshot.update({ where: { id: s.id }, data: d });
-    changed++;
-    if (day(d.docDate) !== day(s.docDate)) moved.push({ cliniceaId: s.cliniceaId, kind: s.kind, reference: s.reference, from: day(s.docDate), to: day(d.docDate) });
-    // A voucher's second date is when the supplier bill was paid / the return refunded.
-    if (s.kind === 'VOUCHER' && d.reversalDate && day(d.reversalDate) !== day(s.reversalDate)) moved.push({ cliniceaId: s.cliniceaId, kind: 'VOUCHER_PAYMENT', reference: s.reference, from: day(s.reversalDate), to: day(d.reversalDate) });
+  // In batches by id: a large clinic has many thousands of records, each with its raw JSON.
+  const BATCH = 500;
+  let after: string | undefined;
+  for (;;) {
+    const snaps = await prisma.sourceSnapshot.findMany({ where: { tenantId, ...(after ? { id: { gt: after } } : {}) }, orderBy: { id: 'asc' }, take: BATCH });
+    if (!snaps.length) break;
+    after = snaps[snaps.length - 1]!.id;
+    for (const s of snaps) {
+      const d = snapshotDates(s.kind, s.docType, (s.raw ?? {}) as Record<string, unknown>, timezone);
+      if (day(d.docDate) === day(s.docDate) && day(d.reversalDate) === day(s.reversalDate)) continue;
+      await prisma.sourceSnapshot.update({ where: { id: s.id }, data: d });
+      changed++;
+      if (day(d.docDate) !== day(s.docDate)) moved.push({ cliniceaId: s.cliniceaId, kind: s.kind, reference: s.reference, from: day(s.docDate), to: day(d.docDate) });
+      // A voucher's second date is when the supplier bill was paid / the return refunded.
+      if (s.kind === 'VOUCHER' && d.reversalDate && day(d.reversalDate) !== day(s.reversalDate)) moved.push({ cliniceaId: s.cliniceaId, kind: 'VOUCHER_PAYMENT', reference: s.reference, from: day(s.reversalDate), to: day(d.reversalDate) });
+    }
   }
   // Wafeq documents dated on the old day (invoices, expenses, bills, debit notes, payments).
-  const links = moved.length ? await prisma.externalLink.findMany({ where: { tenantId, cliniceaId: { in: moved.map((m) => m.cliniceaId) }, NOT: { wafeqStatus: 'DELETED' } } }) : [];
+  const ids = [...new Set(moved.map((m) => m.cliniceaId))];
+  const links: Awaited<ReturnType<typeof prisma.externalLink.findMany>> = [];
+  for (let i = 0; i < ids.length; i += BATCH) links.push(...(await prisma.externalLink.findMany({ where: { tenantId, cliniceaId: { in: ids.slice(i, i + BATCH) }, NOT: { wafeqStatus: 'DELETED' } } })));
   const docTypes: Record<string, string[]> = { BILL: ['INVOICE'], PAYMENT: ['PAYMENT'], VOUCHER: ['EXPENSE', 'BILL', 'DEBIT_NOTE'], VOUCHER_PAYMENT: ['BILL_PAYMENT'] };
   const wafeqDatedDifferently = moved.flatMap((m) =>
     links

@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useMyClinics } from '../lib/auth';
+import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Alert, Badge, Button, Card, Drawer, Empty, ENTITY_LABEL, Field, Input, Json, PageHeader, Pager, Select, statusLabel } from '../components/ui';
 import { useT, type TFn } from '../i18n';
@@ -51,9 +52,12 @@ export function MonitorPage() {
   const filters = { tenantId: sp.get('tenantId') ?? '', status: sp.get('status') ?? '', entity: sp.get('entity') ?? '', from: sp.get('from') ?? '', to: sp.get('to') ?? '', q: sp.get('q') ?? '', page: sp.get('page') ?? '1' };
   const qs = new URLSearchParams(Object.entries(filters).filter(([, v]) => v)).toString();
   const { data, error, reload } = useApi<{ rows: JobRow[]; total: number; page: number; pageSize: number }>(`/api/jobs?${qs}`, { refreshMs: 10000 });
-  const { data: tenants } = useApi<{ id: string; name: string }[]>('/api/tenants');
+  const { data: allTenants } = useApi<{ id: string; name: string }[]>('/api/tenants');
+  const tenants = useMyClinics(allTenants);
   const [open, setOpen] = useState<string | null>(null);
   const [q, setQ] = useState(filters.q);
+  // Back / forward change the address, not this box: keep it showing the search the list is using.
+  useEffect(() => setQ(filters.q), [filters.q]);
   const act = useAction();
   const [note, setNote] = useState<string | null>(null);
   const [traceOpen, setTraceOpen] = useState(false);
@@ -82,7 +86,15 @@ export function MonitorPage() {
               onClick={() =>
                 confirm(t('confirmRetryAll')) &&
                 act.run(async () => {
-                  const r = await api<{ retried: number; matched: number }>('/api/jobs/retry-bulk', { method: 'POST', body: { tenantId: filters.tenantId || undefined } });
+                  const r = await api<{ retried: number; matched: number }>('/api/jobs/retry-bulk', { method: 'POST', body: {
+                    tenantId: filters.tenantId || undefined,
+                    // Exactly what the list shows: a status filter of Failed or Dead narrows it, other statuses mean both.
+                    status: ['FAILED', 'DEAD'].includes(filters.status) ? filters.status : undefined,
+                    entity: filters.entity || undefined,
+                    from: filters.from || undefined,
+                    to: filters.to || undefined,
+                    q: filters.q || undefined,
+                  } });
                   setNote(t('retriedBulk', { retried: r.retried, matched: r.matched }));
                   reload();
                 })
@@ -142,7 +154,7 @@ export function MonitorPage() {
               </thead>
               <tbody>
                 {data.rows.map((r) => (
-                  <tr key={r.id} className="clickable" onClick={() => setOpen(r.id)}>
+                  <tr key={r.id} className="clickable" tabIndex={0} onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), (() => setOpen(r.id))())} onClick={() => setOpen(r.id)}>
                     <td>
                       {ENTITY_LABEL[r.entity]}
                       <div className="cell-sub">{codeLabel(t, 'trigger', r.trigger)}</div>
@@ -191,7 +203,7 @@ export function MonitorPage() {
         )}
         {data && <Pager page={data.page} total={data.total} pageSize={data.pageSize} onPage={(p) => set('page', String(p))} />}
       </Card>
-      <JobDrawer id={open} onClose={() => setOpen(null)} onRetried={reload} />
+      <JobDrawer key={open ?? 'closed'} id={open} onClose={() => setOpen(null)} onRetried={reload} />
     </div>
   );
 }
@@ -249,7 +261,7 @@ function JobDrawer({ id, onClose, onRetried }: { id: string | null; onClose: () 
                 onClick={() =>
                   act.run(async () => {
                     const res = await api<{ ok: boolean; message?: string }>(`/api/jobs/${j.id}/dismiss`, { method: 'POST', body: { reason: reason.trim() } });
-                    if (!res.ok) throw new Error(res.message ?? 'Could not dismiss');
+                    if (!res.ok) throw new Error(res.message ?? t('dismissFailed'));
                     setReason('');
                     onRetried();
                     onClose();

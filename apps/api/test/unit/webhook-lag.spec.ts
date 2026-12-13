@@ -21,11 +21,15 @@ describe('olderThanEvent', () => {
 
 describe('runBill after a webhook', () => {
   const deleted = jest.fn();
-  const engine = new SyncEngine({} as never, {} as never, { runDeletedBill: deleted } as never, {} as never);
-  const ctx = (bill: unknown, webhook?: unknown) =>
-    ({ clinicea: { getBill: async () => bill }, hints: webhook ? { webhook } : {}, steps: [], warnings: [] }) as unknown as SyncContext;
+  let recordedDeleted = false;
+  const engine = new SyncEngine({ snapshotDeleted: async () => recordedDeleted } as never, {} as never, { runDeletedBill: deleted } as never, {} as never);
+  const ctx = (bill: unknown, webhook?: unknown, hints: Record<string, unknown> = {}) =>
+    ({ clinicea: { getBill: async () => bill }, hints: { ...hints, ...(webhook ? { webhook } : {}) }, steps: [], warnings: [] }) as unknown as SyncContext;
 
-  beforeEach(() => deleted.mockReset().mockResolvedValue({ status: 'SKIPPED', summary: 'deleted' }));
+  beforeEach(() => {
+    recordedDeleted = false;
+    deleted.mockReset().mockResolvedValue({ status: 'SKIPPED', summary: 'deleted' });
+  });
 
   it('waits when Clinicea does not return a bill the webhook just announced', async () => {
     await expect(engine.runBill(ctx(null, { operation: 'add', modified: '2026-12-06T14:15:22' }), 'b1')).rejects.toBeInstanceOf(NotCaughtUpError);
@@ -37,9 +41,23 @@ describe('runBill after a webhook', () => {
     await expect(engine.runBill(ctx(stale, { operation: 'cancel', modified: '2026-12-06T14:15:22' }), 'b1')).rejects.toBeInstanceOf(NotCaughtUpError);
   });
 
-  it('still treats a missing bill as deleted for polled jobs and delete events', async () => {
-    await engine.runBill(ctx(null), 'b1');
-    await engine.runBill(ctx(null, { operation: 'delete' }), 'b1');
+  it('reverses a missing bill only when its deletion is confirmed', async () => {
+    await engine.runBill(ctx(null, undefined, { deleted: true }), 'b1'); // the change feed flagged it deleted
+    recordedDeleted = true;
+    await engine.runBill(ctx(null), 'b1'); // a deletion was already recorded
+    expect(deleted).toHaveBeenCalledTimes(2);
+  });
+
+  it('never credits a bill that is merely missing (a temporary gap in Clinicea)', async () => {
+    await expect(engine.runBill(ctx(null), 'b1')).rejects.toBeInstanceOf(NotCaughtUpError);
+    await expect(engine.runBill(ctx(null, { operation: 'delete' }), 'b1')).rejects.toBeInstanceOf(NotCaughtUpError);
+    expect(deleted).not.toHaveBeenCalled();
+  });
+
+  it('a delete event is acted on only once Clinicea no longer shows the bill as live', async () => {
+    await expect(engine.runDeleteEvent(ctx({ ID: 'b1', InvoiceNo: 'INV/1' }), 'b1')).rejects.toBeInstanceOf(NotCaughtUpError);
+    await engine.runDeleteEvent(ctx({ ID: 'b1', InvoiceNo: 'INV/1', IsDeleted: true }), 'b1');
+    await engine.runDeleteEvent(ctx(null), 'b1');
     expect(deleted).toHaveBeenCalledTimes(2);
   });
 });

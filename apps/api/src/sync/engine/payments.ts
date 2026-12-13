@@ -51,12 +51,20 @@ export class PaymentSync {
         await this.links.mark(existing.id, { sourceHash: hash });
         return { status: 'SUCCEEDED', summary: used ? `Advance of ${fmt(used)} ${ctx.currency} from ${p.PaymentReceiptNo} applied to a new bill` : 'Already in Wafeq; allocations updated', reference: p.PaymentReceiptNo, wafeqRef: existing.wafeqId };
       }
-      // Payments are not tax documents: replace the Wafeq payment with the corrected one.
+      // Payments are not tax documents: replace the Wafeq payment with the corrected one. The advance
+      // goes first: if Wafeq refuses to remove it (its credit was already used), nothing has changed
+      // yet, instead of the main payment being gone while the old advance stays.
+      await this.removeAdvance(ctx, p.ID, existing.sourceHash ?? '');
       await ctx.wafeq.deletePayment(existing.wafeqId, this.links.key(ctx, 'delete-payment', p.ID, existing.sourceHash ?? ''));
       step(ctx, 'wafeq.deletePayment', { id: existing.wafeqId, reason: 'edited in Clinicea' });
       await this.links.mark(existing.id, { wafeqStatus: 'DELETED' });
-      await this.removeAdvance(ctx, p.ID, existing.sourceHash ?? '');
-    } else if (ctx.settings.syncStartDate && payDate && payDate < ctx.settings.syncStartDate.toISOString().slice(0, 10)) {
+    } else if (existing?.wafeqStatus === 'DELETED' && (await this.hasLiveAdvance(ctx, p.ID))) {
+      // A replacement that stopped part-way: finish removing the old advance before a new one is
+      // recorded, so the patient's advance is never in Wafeq twice.
+      await this.removeAdvance(ctx, p.ID, 'replaced');
+    }
+    const replacing = !!existing && existing.wafeqStatus !== 'DELETED';
+    if (!replacing && ctx.settings.syncStartDate && payDate && payDate < ctx.settings.syncStartDate.toISOString().slice(0, 10)) {
       return { status: 'SKIPPED', summary: `Payment dated ${payDate}, before the sync start date`, reference: p.PaymentReceiptNo };
     }
 
@@ -145,8 +153,10 @@ export class PaymentSync {
         // Don't leave a cancelled bill's credit half-applied because its payment was rejected.
         for (const r of madeRoom) {
           const cn = await this.links.findReversal(ctx, r.billId);
-          if (cn) await this.credits.apply(ctx, r.invoiceId, cn.id, cn.wafeqId, body.date).catch(() => undefined);
-          step(ctx, 'restoreCreditApplication', { invoice: r.invoiceId });
+          const restored = cn ? await this.credits.apply(ctx, r.invoiceId, cn.id, cn.wafeqId, body.date).then(() => true, () => false) : true;
+          step(ctx, 'restoreCreditApplication', { invoice: r.invoiceId, restored });
+          // Never silent: the cancelled bill's credit note is left only partly applied in Wafeq.
+          if (!restored) ctx.warnings.push(`Credit on Wafeq invoice ${r.invoiceId} could not be re-applied after the payment was refused; re-apply credit note ${cn?.wafeqId ?? ''} to it in Wafeq.`);
         }
         throw e;
       }
@@ -213,6 +223,12 @@ export class PaymentSync {
     step(ctx, 'advance.recorded', { creditNote: cn.id, amount: fmt(fils) });
   }
 
+  private async hasLiveAdvance(ctx: SyncContext, paymentId: string) {
+    const ap = await this.links.get(ctx, 'PAYMENT', `${paymentId}:advance`);
+    const cn = await this.links.get(ctx, 'CREDIT_NOTE', `${paymentId}:advance`);
+    return (!!ap && ap.wafeqStatus !== 'DELETED') || (!!cn && cn.wafeqStatus !== 'DELETED');
+  }
+
   /** Removes the advance part of a receipt (separate payment, if any) and marks its credit note gone. */
   private async removeAdvance(ctx: SyncContext, paymentId: string, why: string) {
     const ap = await this.links.get(ctx, 'PAYMENT', `${paymentId}:advance`);
@@ -271,11 +287,11 @@ export class PaymentSync {
       if (hit) return fed?.ID === paymentId && fed.BillPay?.length && !hit.BillPay?.length ? { ...hit, BillPay: fed.BillPay, PaymentBillID: undefined } : hit;
     }
     if (payload?.ID === paymentId) {
-      if (billIds.length) {
-        // The bill's payment list no longer has it: Clinicea removed it.
-        return { ...payload, IsDeleted: true };
-      }
-      ctx.warnings.push('USED_EVENT_PAYLOAD');
+      // Not in its bills' payment lists. That alone is not proof of deletion (those lists may leave out
+      // refunds or payments on cancelled bills), and deleting real cash in Wafeq on a guess is the
+      // worse mistake. The change feed is the record: it flags a deleted payment (IsDeleted /
+      // DataStatus 3, as for bills), and classifyPayment turns that into a void. Otherwise use it as reported.
+      ctx.warnings.push(billIds.length && !(payload.IsDeleted || payload.DataStatus === 3) ? 'PAYMENT_NOT_IN_BILL_LIST' : 'USED_EVENT_PAYLOAD');
       return payload;
     }
     return null;

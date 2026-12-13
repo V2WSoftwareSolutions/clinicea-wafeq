@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { NotCaughtUpError } from '../common/errors';
 import type { CliniceaBill } from '../integrations/clinicea.types';
-import { classifyBill, localDate, olderThanEvent } from './classify';
+import { classifyBill, isDeletedBill, localDate, olderThanEvent } from './classify';
 import { InvoiceSync } from './engine/invoices';
 import { LinkStore } from './engine/links';
 import { PaymentSync } from './engine/payments';
@@ -33,6 +33,17 @@ export class SyncEngine {
     private readonly payments: PaymentSync,
   ) {}
 
+  /**
+   * A delete webhook. Trusted only once Clinicea's API agrees: if it still returns the bill as live,
+   * read again later (the change feed settles it) instead of crediting the invoice.
+   */
+  async runDeleteEvent(ctx: SyncContext, billId: string): Promise<Outcome> {
+    const bill = await ctx.clinicea.getBill(billId);
+    step(ctx, 'clinicea.getBill', { billId, found: !!bill, deleted: bill ? isDeletedBill(bill) : undefined });
+    if (bill && !isDeletedBill(bill)) throw new NotCaughtUpError(`Clinicea sent a delete for ${bill.InvoiceNo}, but its API still returns the bill`);
+    return this.reversals.runDeletedBill(ctx, billId, bill);
+  }
+
   async runBill(ctx: SyncContext, billId: string): Promise<Outcome> {
     const bill = await ctx.clinicea.getBill(billId);
     step(ctx, 'clinicea.getBill', { billId, found: !!bill, modified: bill?.ModifiedDatetime });
@@ -46,7 +57,11 @@ export class SyncEngine {
       }
     }
     if (!bill) {
-      // Not returned any more: treat like a deletion, which only reverses what was synced.
+      // Missing is not the same as deleted: a temporary gap in Clinicea's API must never credit a
+      // finalized invoice. Reverse only when the deletion is confirmed (the change feed flagged the
+      // bill deleted, or a delete was already recorded); otherwise read again later.
+      const confirmed = ctx.hints.deleted === true || (await this.links.snapshotDeleted(ctx, billId));
+      if (!confirmed) throw new NotCaughtUpError('Clinicea did not return this bill; reading it again before treating it as deleted');
       return this.reversals.runDeletedBill(ctx, billId, null);
     }
     const kind = classifyBill(bill);

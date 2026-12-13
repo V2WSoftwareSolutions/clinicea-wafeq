@@ -43,7 +43,7 @@ export class JobsService {
    * One live job per Clinicea record (unique activeLock). A second trigger while a job is live
    * marks it to run once more after it finishes, instead of creating a duplicate.
    */
-  async enqueue(tenantId: string, entity: Entity, cliniceaId: string, trigger: Trigger, opts: { reference?: string; context?: Record<string, unknown>; delayMs?: number } = {}): Promise<{ job: SyncJob; created: boolean }> {
+  async enqueue(tenantId: string, entity: Entity, cliniceaId: string, trigger: Trigger, opts: { reference?: string; context?: Record<string, unknown>; delayMs?: number } = {}, depth = 0): Promise<{ job: SyncJob; created: boolean }> {
     try {
       const job = await this.prisma.syncJob.create({
         data: { tenantId, entity, cliniceaId, trigger, reference: opts.reference, context: (opts.context ?? {}) as object, ...(opts.delayMs ? { nextRunAt: new Date(Date.now() + opts.delayMs) } : {}) },
@@ -53,7 +53,11 @@ export class JobsService {
     } catch (e) {
       if (!String((e as Error).message).match(/Unique constraint|P2002|Duplicate entry/i)) throw e;
       const live = await this.prisma.syncJob.findFirst({ where: { tenantId, entity, cliniceaId, activeLock: '1' } });
-      if (!live) return this.enqueue(tenantId, entity, cliniceaId, trigger, opts);
+      // The live job finished between the insert and this read: try once more (bounded).
+      if (!live) {
+        if (depth >= 3) throw new Error(`Could not queue ${entity} ${cliniceaId}: it keeps changing; the next poll will pick it up`);
+        return this.enqueue(tenantId, entity, cliniceaId, trigger, opts, depth + 1);
+      }
       const merged = { ...((live.context as object) ?? {}), ...(opts.context ?? {}) } as object;
       await this.prisma.syncJob.update({ where: { id: live.id }, data: { rerun: live.status === 'RUNNING' ? true : live.rerun, context: merged } });
       return { job: live, created: false };
@@ -118,6 +122,7 @@ export class JobsService {
   private async runClaimed(job: NonNullable<Awaited<ReturnType<JobsService['loadJob']>>>): Promise<void> {
     const started = Date.now();
     const ctx: Pick<SyncContext, 'steps' | 'warnings'> & Partial<SyncContext> = { steps: [], warnings: [] };
+    let done: { summary: string; rerun: boolean; context: unknown } | null = null;
     try {
       Object.assign(ctx, await this.buildContext(job.tenantId, (job.context as Record<string, unknown>) ?? {}));
       const outcome =
@@ -126,7 +131,7 @@ export class JobsService {
           : job.entity === 'VOUCHER'
             ? await this.purchases.runVoucher(ctx as SyncContext, job.cliniceaId)
           : job.entity === 'DELETED_BILL'
-            ? await this.engine.runDeletedBill(ctx as SyncContext, job.cliniceaId, null)
+            ? await this.engine.runDeleteEvent(ctx as SyncContext, job.cliniceaId)
             : await this.engine.runPayment(ctx as SyncContext, job.cliniceaId);
 
       await this.prisma.syncAttempt.create({ data: { jobId: job.id, outcome: outcome.status, durationMs: Date.now() - started, steps: redact(ctx.steps) as object } });
@@ -147,10 +152,7 @@ export class JobsService {
         },
       });
       this.log.log({ msg: `${job.entity} ${job.reference ?? job.cliniceaId}: ${outcome.status}`, outcome: outcome.status, wafeqRef: outcome.wafeqRef, durationMs: Date.now() - started, warnings: ctx.warnings.length || undefined });
-      await this.redis.client.del(`failures:${job.tenantId}`);
-      await this.closeSuperseded(job.id, job.tenantId, job.entity, job.cliniceaId, outcome.summary);
-      await this.releaseDependents(job.tenantId, job.entity, job.cliniceaId);
-      if (after.rerun) await this.enqueue(job.tenantId, job.entity, job.cliniceaId, 'DEPENDENCY', { reference: job.reference ?? undefined, context: job.context as Record<string, unknown> });
+      done = { summary: outcome.summary, rerun: after.rerun, context: after.context };
     } catch (raw) {
       const err = asSyncError(raw);
       const lastStep = ctx.steps[ctx.steps.length - 1]?.action;
@@ -169,9 +171,27 @@ export class JobsService {
       });
       await this.onError(job.id, job.tenantId, job.attempts + 1, job.maxAttempts, (job.context as Record<string, unknown>) ?? {}, err, ctx.warnings);
     }
+    if (!done) return;
+    // Housekeeping after success, outside the try above: the document is already in Wafeq and the job
+    // is finished, so a hiccup here must never re-open the job (and re-run it) as if the sync failed.
+    try {
+      await this.redis.client.del(`failures:${job.tenantId}`);
+      await this.closeSuperseded(job.id, job.tenantId, job.entity, job.cliniceaId, done.summary);
+      await this.releaseDependents(job.tenantId, job.entity, job.cliniceaId);
+      // A change arrived while this ran: run again with the context as it is NOW (merged by the trigger),
+      // not the one loaded at the start, so the newer payload/hints are used.
+      if (done.rerun) await this.enqueue(job.tenantId, job.entity, job.cliniceaId, 'DEPENDENCY', { reference: job.reference ?? undefined, context: (done.context as Record<string, unknown>) ?? undefined });
+    } catch (e) {
+      // The sweeper releases dependents and re-queues lost work; this only delays them.
+      this.log.error({ msg: `Clean-up after a successful sync failed: ${(e as Error).message}`, jobId: job.id });
+    }
   }
 
-  private async onError(jobId: string, tenantId: string, attempt: number, maxAttempts: number, context: Record<string, unknown>, err: SyncError, warnings: string[]) {
+  private async onError(jobId: string, tenantId: string, attempt: number, maxAttempts: number, loaded: Record<string, unknown>, err: SyncError, warnings: string[]) {
+    // A trigger may have merged newer hints into the row while this ran: keep them (never write back the
+    // context as it was loaded at the start).
+    const fresh = await this.prisma.syncJob.findUnique({ where: { id: jobId }, select: { context: true } }).catch(() => null);
+    const context = { ...loaded, ...((fresh?.context as Record<string, unknown> | null) ?? {}) };
     const base = { errorClass: err.errorClass, errorCode: err.code, lastError: err.message, warnings: warnings.length ? warnings : undefined, result: err.details ? ({ details: redact(err.details) } as object) : undefined };
 
     if (err instanceof DependencyError) {
@@ -185,6 +205,22 @@ export class JobsService {
         where: { id: jobId },
         data: { ...base, status: 'WAITING_DEPENDENCY', dependsOn: `${dep.entity}:${dep.cliniceaId}`, attempts: { decrement: 1 }, context: { ...context, dependencyWaits: waits } as object },
       });
+      // The bill was read again after the first wait and is still deliberately not synced (before the
+      // start date, excluded clinic, ...): more waiting cannot help, so say why now instead of failing
+      // later with "not in Wafeq yet".
+      if (waits > 1) {
+        const last = await this.prisma.syncJob.findFirst({ where: { tenantId, entity: dep.entity, cliniceaId: dep.cliniceaId, activeLock: null }, orderBy: { finishedAt: 'desc' } });
+        if (last?.status === 'SKIPPED') {
+          const why = (last.result as { summary?: string } | null)?.summary ?? 'it is not synced';
+          await this.finish(jobId, 'FAILED', {
+            ...base,
+            errorClass: 'BUSINESS',
+            errorCode: 'BILL_NOT_SYNCED',
+            lastError: `This payment is for bill ${last.reference ?? dep.cliniceaId}, which is not sent to Wafeq (${why}). Record the payment in Wafeq by hand, or change the setting and click Retry.`,
+          });
+          return;
+        }
+      }
       const r = await this.enqueue(tenantId, dep.entity, dep.cliniceaId, 'DEPENDENCY');
       if (!r.created && ['SUCCEEDED', 'SKIPPED'].includes(r.job.status)) await this.releaseDependents(tenantId, dep.entity, dep.cliniceaId);
       return;
@@ -226,8 +262,16 @@ export class JobsService {
       return;
     }
     if (err.errorClass === 'TRANSIENT') {
-      await this.tripCircuit(tenantId);
+      // Waiting on our own data (credit not booked yet, a record locked by another job) says nothing
+      // about Clinicea or Wafeq being down, so it must not pause the whole clinic.
+      const waitingOnOwnData = ['REFUND_CREDIT_NOT_READY', 'LOCK_BUSY'].includes(err.code);
+      if (!waitingOnOwnData) await this.tripCircuit(tenantId);
       if (attempt >= maxAttempts) {
+        if (err.code === 'REFUND_CREDIT_NOT_READY') {
+          // Typically an advance taken before the sync start date, or booked in Wafeq by hand.
+          await this.finish(jobId, 'FAILED', { ...base, errorClass: 'BUSINESS', lastError: `${err.message} The advance it refunds is not in Wafeq (taken before the sync start date, or booked by hand). Record this refund in Wafeq by hand, then dismiss this item.` });
+          return;
+        }
         await this.finish(jobId, 'DEAD', base);
         return;
       }
@@ -407,15 +451,44 @@ export class JobsService {
     return { ok: true };
   }
 
-  async retryMany(tenantIds: string[] | null, filter: { tenantId?: string; status?: string; errorCode?: string }, actor: Actor) {
+  async retryMany(tenantIds: string[] | null, filter: { tenantId?: string; status?: string; errorCode?: string; errorClass?: string; entity?: string; from?: string; to?: string; q?: string }, actor: Actor) {
     const where: Record<string, unknown> = { status: { in: filter.status ? [filter.status] : ['FAILED', 'DEAD'] } };
     if (filter.tenantId) where.tenantId = filter.tenantId;
     if (tenantIds) where.tenantId = filter.tenantId && tenantIds.includes(filter.tenantId) ? filter.tenantId : { in: tenantIds };
     if (filter.errorCode) where.errorCode = filter.errorCode;
+    if (filter.errorClass) where.errorClass = filter.errorClass;
+    // The same filters as the Sync monitor list (see MonitoringController.list).
+    if (filter.entity) where.entity = filter.entity;
+    if (filter.from || filter.to) where.createdAt = { ...(filter.from ? { gte: new Date(filter.from + 'T00:00:00Z') } : {}), ...(filter.to ? { lte: new Date(filter.to + 'T23:59:59Z') } : {}) };
+    if (filter.q) where.OR = [{ reference: { contains: filter.q } }, { cliniceaId: { contains: filter.q } }, { wafeqRef: { contains: filter.q } }, { errorCode: { contains: filter.q } }];
     const jobs = await this.prisma.syncJob.findMany({ where, take: 500, orderBy: { createdAt: 'asc' } });
     let ok = 0;
     for (const j of jobs) if ((await this.retry(tenantIds, j.id, actor)).ok) ok++;
     return { retried: ok, matched: jobs.length };
+  }
+
+  /**
+   * Re-runs records that were skipped for a reason that has just been removed (an earlier sync start
+   * date, a clinic switched back on). Only each record's latest job; records synced since are left alone.
+   */
+  async retrySkipped(tenantId: string, reason: string) {
+    const skipped = await this.prisma.syncJob.findMany({
+      where: { tenantId, status: 'SKIPPED', result: { path: '$.summary', string_contains: reason } },
+      orderBy: { createdAt: 'desc' },
+      take: 2000,
+    });
+    const seen = new Set<string>();
+    let queued = 0;
+    for (const j of skipped) {
+      const k = `${j.entity}:${j.cliniceaId}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const newer = await this.prisma.syncJob.findFirst({ where: { tenantId, entity: j.entity, cliniceaId: j.cliniceaId, createdAt: { gt: j.createdAt } }, select: { id: true } });
+      if (newer) continue;
+      if ((await this.retry([tenantId], j.id, { email: 'system' } as Actor)).ok) queued++;
+    }
+    if (queued) this.log.log({ msg: `Re-queued ${queued} records skipped as "${reason}"`, tenantId, count: queued });
+    return queued;
   }
 
   /** Re-queues jobs whose BullMQ entry was lost (e.g. Redis flushed) and re-checks old dependency waits. */

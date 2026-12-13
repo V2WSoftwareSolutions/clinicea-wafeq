@@ -1,3 +1,4 @@
+import { okToLeave } from '../lib/unsaved';
 import type { ReactElement } from 'react';
 import { useT, useI18n } from '../i18n';
 import { useTheme, type ThemePref } from '../lib/theme';
@@ -8,7 +9,7 @@ export function LangSwitch() {
   const t = useT('common');
   const other = lang === 'ar' ? 'en' : 'ar';
   return (
-    <button type="button" className="pref-btn" lang={other} onClick={() => setLang(other)} aria-label={t('lang.label')}>
+    <button type="button" className="pref-btn" lang={other} onClick={() => okToLeave(t('common.unsavedConfirm')) && setLang(other)} aria-label={t('lang.label')}>
       {t('lang.switchTo')}
     </button>
   );

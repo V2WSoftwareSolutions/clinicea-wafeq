@@ -30,6 +30,21 @@ export function Layout() {
   const [open, setOpen] = useState(false);
   const loc = useLocation();
   useEffect(() => setOpen(false), [loc.pathname]);
+  // Phone layout (max-width 900px, see styles.css): the closed menu is off screen, so it must not take
+  // keyboard focus (inert), and Escape closes it when open.
+  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 900px)').matches);
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 900px)');
+    const on = () => setNarrow(mq.matches);
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, []);
+  useEffect(() => {
+    if (!open) return;
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, [open]);
 
   // Someone who works for one clinic goes straight to it; a list of one is an extra click.
   const ownClinic = !me?.isSuperAdmin && me?.memberships.length === 1 ? me.memberships[0]!.tenantId : null;
@@ -43,7 +58,7 @@ export function Layout() {
 
   return (
     <div className={`shell ${open ? 'nav-open' : ''}`}>
-      <aside className="sidebar" aria-label={t('appName')}>
+      <aside className="sidebar" aria-label={t('appName')} inert={narrow && !open ? true : undefined}>
         <div className="brand">
           <BrandMark />
           <div className="brand-text">

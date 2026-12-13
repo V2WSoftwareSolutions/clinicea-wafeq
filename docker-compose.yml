@@ -26,8 +26,10 @@ services:
       REDIS_URL: redis://redis:6379/0
       RUN_WORKERS: "false"
       RUN_SCHEDULERS: "false"
-      # Load balancer + nginx in front of the API: per-IP sign-in and webhook limits need the real client IP.
-      TRUST_PROXY_HOPS: "2"
+      # Proxies in front of the API whose X-Forwarded-For is trusted: 1 = only this stack's nginx.
+      # Set TRUST_PROXY_HOPS=2 in .env when a load balancer sits in front of "web". Too high a value
+      # lets a client forge its IP and get round the per-IP sign-in and webhook limits.
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
     depends_on: { mysql: { condition: service_healthy }, redis: { condition: service_healthy } }
     restart: unless-stopped
 
@@ -40,16 +42,23 @@ services:
       RUN_WORKERS: "true"
       RUN_SCHEDULERS: "true"
     command: ["node", "dist/worker.js"]
-    # The worker serves no HTTP, so the image's HTTP healthcheck does not apply to it.
-    healthcheck: { disable: true }
+    # The worker serves no HTTP: it touches a file every 30 s while Redis, MySQL and its queue answer,
+    # and exits after 5 minutes stuck (restart: unless-stopped then starts a fresh one).
+    healthcheck:
+      test: ["CMD", "node", "-e", "const s=require('fs').statSync('/tmp/clinic-sync-worker-alive');process.exit(Date.now()-s.mtimeMs<120000?0:1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
     # Let running jobs finish on shutdown instead of waiting for the stuck-job sweeper.
     stop_grace_period: 60s
-    depends_on: { api: { condition: service_started } }
+    # The API applies database migrations when it starts: wait until it is healthy.
+    depends_on: { api: { condition: service_healthy } }
     restart: unless-stopped
 
   web:
     build: { context: ., dockerfile: apps/web/Dockerfile }
-    ports: ["8080:80"]
+    # Local only by default; set WEB_BIND=0.0.0.0 in .env (behind TLS) to expose it.
+    ports: ["${WEB_BIND:-127.0.0.1}:8080:80"]
     depends_on: [api]
     restart: unless-stopped
 

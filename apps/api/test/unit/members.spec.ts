@@ -6,7 +6,7 @@ import { TenantsController } from '../../src/tenants/tenants.controller';
 const superAdmin: AuthUser = { id: 's', email: 'sa@x.test', name: 'S', isSuperAdmin: true, memberships: [] };
 const clinicAdmin: AuthUser = { id: 'a', email: 'ca@x.test', name: 'A', isSuperAdmin: false, memberships: [{ tenantId: 'c1', role: 'TENANT_ADMIN' }] };
 
-function setup(users: { id: string; email: string; isSuperAdmin: boolean }[] = []) {
+function setup(users: { id: string; email: string; isSuperAdmin: boolean }[] = [], members: { userId: string; role: string }[] = []) {
   const created: unknown[] = [];
   const upserts: unknown[] = [];
   const prisma = {
@@ -14,7 +14,13 @@ function setup(users: { id: string; email: string; isSuperAdmin: boolean }[] = [
       findUnique: async ({ where }: { where: { email: string } }) => users.find((u) => u.email === where.email) ?? null,
       create: async ({ data }: { data: { email: string } }) => (created.push(data), { id: 'new', ...data, isSuperAdmin: false }),
     },
-    tenantUser: { upsert: async (a: unknown) => (upserts.push(a), a) },
+    tenantUser: {
+      upsert: async (a: unknown) => (upserts.push(a), a),
+      count: async ({ where }: { where: { role?: string } }) => members.filter((m) => !where.role || m.role === where.role).length,
+      findUnique: async ({ where }: { where: { tenantId_userId: { userId: string } } }) => members.find((m) => m.userId === where.tenantId_userId.userId) ?? null,
+      findMany: async ({ where }: { where: { role?: string } }) => members.filter((m) => !where.role || m.role === where.role),
+      deleteMany: async () => ({ count: 1 }),
+    },
     tenant: {
       findMany: async () => [
         { id: 'c1', name: 'Mine', status: 'ACTIVE', settings: null, clinicea: null, wafeq: null },
@@ -33,6 +39,18 @@ function setup(users: { id: string; email: string; isSuperAdmin: boolean }[] = [
 }
 
 describe('adding people to a clinic', () => {
+  it('a Super Admin cannot add a Clinic Admin once the clinic has one (they decide who has access)', async () => {
+    const { ctl, req, upserts } = setup([], [{ userId: 'a', role: 'TENANT_ADMIN' }]);
+    await expect(ctl.addMember('c1', { email: 'mine@x.test', role: 'TENANT_ADMIN', name: 'Me', password: 'long-enough-1' }, req(superAdmin))).rejects.toBeInstanceOf(ForbiddenException);
+    expect(upserts).toHaveLength(0);
+  });
+  it('the last Clinic Admin cannot be removed or demoted', async () => {
+    const { ctl, req } = setup([{ id: 'b', email: 'b@x.test', isSuperAdmin: false }], [{ userId: 'a', role: 'TENANT_ADMIN' }, { userId: 'b', role: 'TENANT_ADMIN' }]);
+    await expect(ctl.removeMember('c1', 'b', req(clinicAdmin))).resolves.toEqual({ ok: true });
+    const only = setup([{ id: 'b', email: 'b@x.test', isSuperAdmin: false }], [{ userId: 'b', role: 'TENANT_ADMIN' }]);
+    await expect(only.ctl.removeMember('c1', 'b', only.req(clinicAdmin))).rejects.toBeInstanceOf(BadRequestException);
+    await expect(only.ctl.addMember('c1', { email: 'b@x.test', role: 'SUPPORT' }, only.req(clinicAdmin))).rejects.toBeInstanceOf(BadRequestException);
+  });
   it('a Super Admin can add a Clinic Admin', async () => {
     const { ctl, req, upserts } = setup();
     await ctl.addMember('c1', { email: 'New@Clinic.test', role: 'TENANT_ADMIN', name: 'New', password: 'long-enough-1' }, req(superAdmin));

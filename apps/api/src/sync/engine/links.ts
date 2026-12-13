@@ -85,6 +85,11 @@ export class LinkStore {
     });
   }
 
+  /** The credit note issued when a bill was cancelled or exchanged (not deleted). */
+  findCancellation(ctx: SyncContext, billId: string) {
+    return this.prisma.externalLink.findFirst({ where: { tenantId: ctx.tenantId, entityType: 'CREDIT_NOTE', cliniceaId: { in: [`${billId}:cancel`, `${billId}:exchange`] } } });
+  }
+
   /** The invoice of the new bill of an exchange, found from the original bill. */
   exchangeChild(ctx: SyncContext, originalBillId: string) {
     return this.prisma.externalLink.findFirst({ where: { tenantId: ctx.tenantId, entityType: 'INVOICE', relatedCliniceaId: originalBillId } });
@@ -148,6 +153,12 @@ export class LinkStore {
       where: { tenantId: ctx.tenantId, kind: 'BILL', cliniceaId: billId, isDeleted: false },
       data: { docType: 'DELETED', isDeleted: true, reversalDate: new Date(today + 'T00:00:00Z') },
     });
+  }
+
+  /** Whether this bill's deletion has already been recorded (from the change feed or a delete event). */
+  async snapshotDeleted(ctx: SyncContext, billId: string) {
+    const s = await this.prisma.sourceSnapshot.findUnique({ where: { tenantId_kind_cliniceaId: { tenantId: ctx.tenantId, kind: 'BILL', cliniceaId: billId } }, select: { isDeleted: true } });
+    return !!s?.isDeleted;
   }
 
   async snapshotRaw(ctx: SyncContext, billId: string) {

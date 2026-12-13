@@ -1,3 +1,4 @@
+import { useMyClinics } from '../lib/auth';
 import { useEffect, useState } from 'react';
 import { Alert, Badge, Button, Card, Drawer, Empty, Field, Input, PageHeader, Select } from '../components/ui';
 import { useI18n, useT, type TFn } from '../i18n';
@@ -45,7 +46,8 @@ const codeLabel = (t: TFn, group: string, code: string) => {
 
 export function ReconciliationPage() {
   const t = useT('reconciliation');
-  const { data: tenants } = useApi<{ id: string; name: string }[]>('/api/tenants');
+  const { data: allTenants } = useApi<{ id: string; name: string; currency?: string }[]>('/api/tenants');
+  const tenants = useMyClinics(allTenants);
   const [tenantId, setTenantId] = useState('');
   const [from, setFrom] = useState(iso(new Date(Date.now() - 13 * 86400_000)));
   const [to, setTo] = useState(iso(new Date()));
@@ -54,6 +56,7 @@ export function ReconciliationPage() {
   useEffect(() => {
     if (!tenantId && tenants?.length) setTenantId(tenants[0].id);
   }, [tenants, tenantId]);
+  const cur = allTenants?.find((tn) => tn.id === tenantId)?.currency ?? 'AED';
   const { data, error, reload } = useApi<Row[]>(tenantId ? `/api/tenants/${tenantId}/reconciliation?from=${from}&to=${to}` : null);
   const act = useAction();
 
@@ -109,15 +112,15 @@ export function ReconciliationPage() {
               </thead>
               <tbody>
                 {data.map((r) => (
-                  <tr key={r.id} className="clickable" onClick={() => setOpen(r)}>
+                  <tr key={r.id} className="clickable" tabIndex={0} onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), (() => setOpen(r))())} onClick={() => setOpen(r)}>
                     <td className="nowrap">
                       <bdi dir="ltr">{r.date.slice(0, 10)}</bdi>
                     </td>
                     <td>
                       <div className="ellipsis" title={r.clinicName}>{r.clinicName}</div>
                     </td>
-                    <td className="num">{fmtMoney(r.cliniceaBills)}</td>
-                    <td className="num">{fmtMoney(r.wafeqInvoices)}</td>
+                    <td className="num">{fmtMoney(r.cliniceaBills, cur)}</td>
+                    <td className="num">{fmtMoney(r.wafeqInvoices, cur)}</td>
                     <td className="num">
                       {fmtMoney(r.cliniceaReturns, '')} / {fmtMoney(r.wafeqCreditNotes, '')}
                     </td>
@@ -137,7 +140,7 @@ export function ReconciliationPage() {
                       )}
                     </td>
                     <td className="num" style={{ color: Number(r.difference) ? 'var(--bad)' : undefined }}>
-                      {fmtMoney(r.difference)}
+                      {fmtMoney(r.difference, cur)}
                     </td>
                     <td>
                       <Badge status={r.status} />
@@ -149,12 +152,12 @@ export function ReconciliationPage() {
           </div>
         )}
       </Card>
-      {open && <DayDrawer row={open} tenantId={tenantId} onClose={() => setOpen(null)} onSaved={() => (reload(), setOpen(null))} />}
+      {open && <DayDrawer row={open} tenantId={tenantId} cur={cur} onClose={() => setOpen(null)} onSaved={() => (reload(), setOpen(null))} />}
     </div>
   );
 }
 
-function DayDrawer({ row, tenantId, onClose, onSaved }: { row: Row; tenantId: string; onClose: () => void; onSaved: () => void }) {
+function DayDrawer({ row, tenantId, cur, onClose, onSaved }: { row: Row; tenantId: string; cur: string; onClose: () => void; onSaved: () => void }) {
   const t = useT('reconciliation');
   const { lang } = useI18n();
   const date = row.date.slice(0, 10);
@@ -180,7 +183,7 @@ function DayDrawer({ row, tenantId, onClose, onSaved }: { row: Row; tenantId: st
             {Object.entries(row.details.differences).map(([k, v]) => (
               <div key={k} style={{ display: 'contents' }}>
                 <dt>{codeLabel(t, 'diff', k)}</dt>
-                <dd style={{ color: Number(v) ? 'var(--bad)' : undefined }}>{fmtMoney(v)}</dd>
+                <dd style={{ color: Number(v) ? 'var(--bad)' : undefined }}>{fmtMoney(v, cur)}</dd>
               </div>
             ))}
           </dl>

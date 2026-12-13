@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { Alert, Badge, Button, Card, Empty, Field, Input, PageHeader, Select, Tabs, Toggle } from '../components/ui';
+import { Alert, Badge, Button, Card, Empty, Field, Input, PageHeader, Select, Tabs, Toggle, CopyButton } from '../components/ui';
 import { useT, type TFn } from '../i18n';
 import { api, fmtDate, fmtMoney, timeAgo } from '../lib/api';
+import { hasUnsaved, okToLeave, useUnsaved } from '../lib/unsaved';
 import { useAuth } from '../lib/auth';
 import { useAction, useApi } from '../lib/hooks';
 
@@ -22,6 +23,8 @@ interface Tenant {
   country: string;
   settings: Settings | null;
   connections: Conn;
+  /** Whether the clinic has a Clinic Admin (a Super Admin may add one only when it has none). */
+  hasClinicAdmin?: boolean;
 }
 interface Settings {
   syncEnabled: boolean;
@@ -100,14 +103,21 @@ export function TenantDetailPage() {
   // Tools act on the clinic's bills (poll, re-sync) and lead to the Sync monitor: members only.
   const tabIds = seesData ? TAB_IDS : TAB_IDS.filter((x) => x !== 'tools');
   const tab = tabIds.includes(params.get('tab') ?? '') ? (params.get('tab') as string) : 'setup';
-  const setTab = (id: string) => setParams((p) => (p.set('tab', id), p), { replace: true });
+  const setTab = (id: string) => okToLeave(t('unsavedConfirm')) && setParams((p) => (p.set('tab', id), p), { replace: true });
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => {
+      if (hasUnsaved()) e.preventDefault();
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, []);
   const editable = canConfigure(tenantId);
   const clinicAdmin = !!me?.memberships.some((m) => m.tenantId === tenantId && m.role === 'TENANT_ADMIN');
   const refresh = () => {
     reload();
     reloadReady();
   };
-  if (error) return <Alert tone="bad">{error}</Alert>;
+  if (error && !tenant) return <Alert tone="bad">{error}</Alert>;
   if (!tenant) return <div className="muted">{t('common.loading')}</div>;
   return (
     <div>
@@ -134,7 +144,14 @@ export function TenantDetailPage() {
       {tab === 'setup' && <Setup tenant={tenant} ready={ready} editable={editable} onChange={refresh} onGo={setTab} />}
       {tab === 'mappings' && <Mappings onGo={setTab} tenantId={tenant.id} editable={editable} syncPurchases={!!tenant.settings?.syncPurchases} uae={(tenant.country ?? 'AE') === 'AE'} onSaved={refresh} />}
       {tab === 'settings' && <SettingsTab tenant={tenant} ready={ready} editable={editable} superAdmin={!!me?.isSuperAdmin} onSaved={refresh} />}
-      {tab === 'users' && (seesData ? <Users tenantId={tenant.id} manage={clinicAdmin} /> : editable && <AddClinicAdmin tenantId={tenant.id} />)}
+      {tab === 'users' &&
+        (seesData ? (
+          <Users tenantId={tenant.id} manage={clinicAdmin} myId={me?.id} />
+        ) : tenant.hasClinicAdmin ? (
+          <Alert tone="info">{t('usersSaHasAdmin')}</Alert>
+        ) : (
+          editable && <AddClinicAdmin tenantId={tenant.id} onAdded={reload} />
+        ))}
       {tab === 'tools' && <Tools tenantId={tenant.id} />}
     </div>
   );
@@ -399,9 +416,7 @@ function Setup({ tenant, ready, editable, onChange, onGo }: { tenant: Tenant; re
                       <td>
                         <div className="copy">
                           <Input readOnly dir="ltr" value={e.url} onFocus={(ev) => ev.target.select()} aria-label={t('hookUrl')} />
-                          <Button size="sm" onClick={() => navigator.clipboard?.writeText(e.url)}>
-                            {t('common.copy')}
-                          </Button>
+                          <CopyButton text={e.url} />
                         </div>
                       </td>
                     </tr>
@@ -463,6 +478,8 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved, onGo }: { t
   const [okMsg, setOk] = useState(false);
   /** Pre-filled values (key → value). Shown highlighted until saved; nothing is saved without the user. */
   const [sug, setSug] = useState<Record<string, string>>({});
+  const [base, setBase] = useState('');
+  useUnsaved('mappings', editable && !!m && JSON.stringify(m) !== base);
   const act = useAction();
 
   useEffect(() => {
@@ -484,10 +501,12 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved, onGo }: { t
         (key) => savedPurchaseTax.find((x) => x.cliniceaTaxKey === key) ?? { cliniceaTaxKey: key, ratePercent: c.data!.purchaseTaxes?.find((x) => x.key === key)?.rate ?? 5, wafeqTaxRateId: '' },
       ),
     };
-    const s = suggestMappings(merged, w.data, c.data);
+    // Suggestions are for whoever saves them; read-only viewers see only what is really saved.
+    const s = editable ? suggestMappings(merged, w.data, c.data) : { m: merged, marks: {} };
     setSug(s.marks);
     setM(s.m);
-  }, [saved, c.data, w.data]);
+    setBase(JSON.stringify(s.m));
+  }, [saved, c.data, w.data, editable]);
 
   if (w.error || c.error)
     return (
@@ -591,7 +610,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved, onGo }: { t
                   </td>
                 )}
                 <td>
-                  <Toggle disabled={!editable} checked={x.enabled} label="" onChange={(v) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, enabled: v } : y)) })} />
+                  <Toggle disabled={!editable} checked={x.enabled} label={<span className="sr-only">{t('mapClinicColSync')} {x.clinicName}</span>} onChange={(v) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, enabled: v } : y)) })} />
                 </td>
               </tr>
             ))}
@@ -830,7 +849,8 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
   const s = tenant.settings;
   const [f, setF] = useState({
     syncEnabled: s?.syncEnabled ?? false,
-    syncStartDate: s?.syncStartDate?.slice(0, 10) ?? new Date().toISOString().slice(0, 10),
+    // Today in the clinic's timezone (not UTC: in Dubai before 04:00 that would still be yesterday).
+    syncStartDate: s?.syncStartDate?.slice(0, 10) ?? new Date().toLocaleDateString('en-CA', { timeZone: tenant.timezone }),
     finalizeInvoices: s?.finalizeInvoices ?? true,
     reissueOnEdit: s?.reissueOnEdit ?? false,
     totalsTolerance: Number(s?.totalsTolerance ?? 0.01),
@@ -847,6 +867,9 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
   const [moved, setMoved] = useState<{ document: string; type: string; wafeqDate: string; cliniceaDate: string }[]>([]);
   const zones = useMemo(() => timezoneOptions(tenant.timezone), [tenant.timezone]);
   const act = useAction();
+  const syncState = JSON.stringify([f, tz, country]);
+  const [syncBase, setSyncBase] = useState(syncState);
+  useUnsaved('settings', editable && syncState !== syncBase);
   const saveSync = async () => {
     const changes: { timezone?: string; country?: string } = {};
     if (tz !== tenant.timezone) changes.timezone = tz;
@@ -855,7 +878,10 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
       const r = await api<{ redated?: { wafeqDatedDifferently: typeof moved } }>(`/api/tenants/${tenant.id}`, { method: 'PATCH', body: changes });
       setMoved(r.redated?.wafeqDatedDifferently ?? []);
     }
-    await api(`/api/tenants/${tenant.id}/settings`, { method: 'PUT', body: { ...f, writeOffAccountId: f.writeOffAccountId || null } });
+    // An empty or out-of-range interval would be refused (or read as 0): keep it within 15-1440 minutes.
+    const pollIntervalMinutes = Math.min(1440, Math.max(15, Math.round(f.pollIntervalMinutes) || 60));
+    await api(`/api/tenants/${tenant.id}/settings`, { method: 'PUT', body: { ...f, pollIntervalMinutes, writeOffAccountId: f.writeOffAccountId || null } });
+    setSyncBase(syncState);
     done(t('setSyncSaved'));
   };
   const done = (m: string) => {
@@ -954,7 +980,7 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
           </div>
           {editable && (
             <div>
-              <Button disabled={act.busy} onClick={() => act.run(async () => (await api(`/api/tenants/${tenant.id}`, { method: 'PATCH', body: { ...d, contactEmail: d.contactEmail || undefined, legalName: d.legalName || undefined } }), done(t('detailsSaved'))))}>
+              <Button disabled={act.busy} onClick={() => act.run(async () => (await api(`/api/tenants/${tenant.id}`, { method: 'PATCH', body: { ...d, contactEmail: d.contactEmail.trim() || null, legalName: d.legalName.trim() || null } }), done(t('detailsSaved'))))}>
                 {t('detailsSave')}
               </Button>
             </div>
@@ -990,7 +1016,7 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
  * A Super Admin does not see who uses a clinic (names, emails, sign-ins are the clinic's data). They
  * only hand the clinic to its Clinic Admin, who then manages everyone else on this tab.
  */
-function AddClinicAdmin({ tenantId }: { tenantId: string }) {
+function AddClinicAdmin({ tenantId, onAdded }: { tenantId: string; onAdded: () => void }) {
   const t = useT(NS);
   const [f, setF] = useState({ email: '', name: '', password: '' });
   const [added, setAdded] = useState<string | null>(null);
@@ -1017,6 +1043,7 @@ function AddClinicAdmin({ tenantId }: { tenantId: string }) {
             await api(`/api/tenants/${tenantId}/members`, { method: 'POST', body: { email: f.email, role: 'TENANT_ADMIN', name: f.name || undefined, password: f.password || undefined } });
             setAdded(f.email.trim());
             setF({ email: '', name: '', password: '' });
+            setTimeout(onAdded, 2500);
           })}>
             {t('usersSaAdd')}
           </Button>
@@ -1026,7 +1053,7 @@ function AddClinicAdmin({ tenantId }: { tenantId: string }) {
   );
 }
 
-function Users({ tenantId, manage }: { tenantId: string; manage: boolean }) {
+function Users({ tenantId, manage, myId }: { tenantId: string; manage: boolean; myId?: string }) {
   const t = useT(NS);
   const { data, reload } = useApi<{ userId: string; email: string; name: string; role: string; isActive: boolean; lastLoginAt: string | null }[]>(`/api/tenants/${tenantId}/members`);
   const [f, setF] = useState({ email: '', name: '', password: '', role: 'SUPPORT' });
@@ -1056,7 +1083,7 @@ function Users({ tenantId, manage }: { tenantId: string; manage: boolean }) {
                   <td>{u.role === 'TENANT_ADMIN' ? t('common.role.tenantAdmin') : t('common.role.support')}</td>
                   <td className="muted">{timeAgo(u.lastLoginAt)}</td>
                   <td className="right">
-                    {manage && (
+                    {manage && u.userId !== myId && (
                       <Button size="sm" variant="danger" onClick={() => confirm(t('usersConfirmRemove', { email: u.email })) && act.run(async () => (await api(`/api/tenants/${tenantId}/members/${u.userId}`, { method: 'DELETE' }), reload()))}>
                         {t('usersRemove')}
                       </Button>
@@ -1209,7 +1236,7 @@ function InventoryCard({ tenant, editable, onSaved }: { tenant: Tenant; editable
             <Button variant="primary" disabled={act.busy} onClick={() => act.run(save)}>
               {t('invSave')}
             </Button>
-            {s?.syncInventory && (
+            {s?.syncInventory && seesData && (
               <Button disabled={act.busy} onClick={() => act.run(async () => (await api(`/api/tenants/${tenant.id}/inventory/post-now`, { method: 'POST' }), summary.reload()))}>
                 {t('invPostNow')}
               </Button>

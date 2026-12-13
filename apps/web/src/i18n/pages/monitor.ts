@@ -7,7 +7,7 @@ export const monitor: Messages = {
     subtitle: 'Every Clinicea bill and payment the middleware handled, with what happened in Wafeq.',
     traceRecord: 'Trace a record',
     retryAllFailed: 'Retry all failed',
-    confirmRetryAll: 'Retry every failed and dead-letter job for the selected clinic filter?',
+    confirmRetryAll: 'Retry every failed item that matches the filters above?',
     retriedBulk: 'Retried {retried} of {matched} jobs.',
     retrying: 'Retrying {ref}.',
 
@@ -47,6 +47,7 @@ export const monitor: Messages = {
 
     retryNow: 'Retry now',
     dismiss: 'Dismiss',
+    dismissFailed: 'This item could not be dismissed. Refresh the page and try again.',
     dismissReason: 'Reason for dismissing (e.g. test event, booked in Wafeq by hand)',
     attemptsOne: '1 attempt',
     attemptsMany: '{n} attempts',
@@ -64,6 +65,8 @@ export const monitor: Messages = {
     'warning.CONTACT_WITHOUT_EMAIL_OR_PHONE': 'Contact created without email or phone.',
     'warning.UNALLOCATED_AMOUNT_KEPT_AS_CREDIT': 'Part of the payment is not allocated to a bill; it stays as customer credit.',
     'warning.USED_EVENT_PAYLOAD': 'Payment taken as Clinicea reported it (webhook or change feed); it has no bill to re-read it from, e.g. a refund of an advance.',
+    'warning.STOCK_LINES_TRUNCATED': 'Clinicea had more stock movements around this voucher than could be read in one go, so some item lines may be summarised. Check the Wafeq bill’s lines.',
+    'warning.PAYMENT_NOT_IN_BILL_LIST': 'Clinicea’s bill no longer lists this payment, but its change feed does not mark it deleted, so it was kept as reported. If it was really deleted in Clinicea, delete it in Wafeq too.',
     cliniceaId: 'Clinicea ID',
     result: 'Result',
     inWafeq: 'In Wafeq',
@@ -105,7 +108,7 @@ export const monitor: Messages = {
     subtitle: 'كل فاتورة ودفعة من Clinicea عالجها النظام، وما تم بشأنها في Wafeq.',
     traceRecord: 'تتبّع سجل',
     retryAllFailed: 'إعادة محاولة كل ما فشل',
-    confirmRetryAll: 'هل تريد إعادة محاولة كل المهام الفاشلة والمتوقفة نهائيًا ضمن عامل تصفية العيادة المحدد؟',
+    confirmRetryAll: 'هل تريد إعادة محاولة كل العناصر الفاشلة المطابقة لعوامل التصفية أعلاه؟',
     retriedBulk: 'تمت إعادة محاولة {retried} من أصل {matched} مهمة.',
     retrying: 'جارٍ إعادة محاولة {ref}.',
 
@@ -145,6 +148,7 @@ export const monitor: Messages = {
 
     retryNow: 'إعادة المحاولة الآن',
     dismiss: 'تجاهل',
+    dismissFailed: 'تعذّر تجاهل هذا العنصر. حدّث الصفحة وحاول مرة أخرى.',
     dismissReason: 'سبب التجاهل (مثل: حدث تجريبي، أو سُجّل في Wafeq يدويًا)',
     attemptsOne: 'محاولة واحدة',
     attemptsMany: 'المحاولات: {n}',
@@ -162,6 +166,8 @@ export const monitor: Messages = {
     'warning.CONTACT_WITHOUT_EMAIL_OR_PHONE': 'تم إنشاء جهة الاتصال بدون بريد إلكتروني أو رقم هاتف.',
     'warning.UNALLOCATED_AMOUNT_KEPT_AS_CREDIT': 'جزء من الدفعة غير مخصص لأي فاتورة، ويبقى رصيدًا دائنًا للعميل.',
     'warning.USED_EVENT_PAYLOAD': 'أُخذت الدفعة كما أرسلها Clinicea (Webhook أو موجز التغييرات)؛ لا توجد فاتورة لإعادة قراءتها منها، مثل استرداد دفعة مقدمة.',
+    'warning.STOCK_LINES_TRUNCATED': 'لدى Clinicea حركات مخزون حول هذا السند أكثر مما يمكن قراءته دفعة واحدة، لذا قد تُختصر بعض البنود. راجع بنود فاتورة Wafeq.',
+    'warning.PAYMENT_NOT_IN_BILL_LIST': 'لم تعد فاتورة Clinicea تُظهر هذه الدفعة، لكن موجز التغييرات لا يشير إلى حذفها، لذا أُبقيت كما وردت. إذا حُذفت فعلًا في Clinicea فاحذفها في Wafeq أيضًا.',
     cliniceaId: 'معرّف Clinicea',
     result: 'النتيجة',
     inWafeq: 'في Wafeq',
