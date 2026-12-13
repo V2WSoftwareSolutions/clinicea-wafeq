@@ -71,22 +71,22 @@ export class AuthService {
    * the token as well, so the grace window never revives a session the user ended.
    */
   async refresh(refreshToken: string | undefined): Promise<Tokens> {
-    if (!refreshToken) throw new UnauthorizedException('No session');
+    if (!refreshToken) throw new UnauthorizedException('Please sign in.');
     const row = await this.prisma.refreshToken.findUnique({ where: { tokenHash: this.crypto.sha256(refreshToken) } });
-    if (!row) throw new UnauthorizedException('Session expired');
+    if (!row) throw new UnauthorizedException('Your session has ended. Please sign in again.');
     if (row.revokedAt && row.expiresAt > new Date() && Date.now() - row.revokedAt.getTime() < REUSE_GRACE_MS) {
       const user = await this.prisma.user.findUnique({ where: { id: row.userId } });
-      if (!user?.isActive) throw new UnauthorizedException('User is not active');
+      if (!user?.isActive) throw new UnauthorizedException('This account is switched off. Ask your administrator.');
       return this.issue(row.userId);
     }
     if (row.revokedAt) {
       await this.prisma.refreshToken.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: new Date(), expiresAt: new Date() } });
       await this.audit.record('auth.refresh_reuse_detected', { actor: { userId: row.userId } });
-      throw new UnauthorizedException('Session expired');
+      throw new UnauthorizedException('Your session has ended. Please sign in again.');
     }
-    if (row.expiresAt < new Date()) throw new UnauthorizedException('Session expired');
+    if (row.expiresAt < new Date()) throw new UnauthorizedException('Your session has ended. Please sign in again.');
     const user = await this.prisma.user.findUnique({ where: { id: row.userId } });
-    if (!user?.isActive) throw new UnauthorizedException('User is not active');
+    if (!user?.isActive) throw new UnauthorizedException('This account is switched off. Ask your administrator.');
     await this.prisma.refreshToken.update({ where: { id: row.id }, data: { revokedAt: new Date() } });
     return this.issue(row.userId);
   }

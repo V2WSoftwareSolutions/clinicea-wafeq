@@ -46,7 +46,9 @@ export async function restoreSession(): Promise<boolean> {
 }
 
 export async function api<T = unknown>(path: string, opts: { method?: string; body?: unknown; retry?: boolean } = {}): Promise<T> {
-  const res = await fetch(path, {
+  let res: Response;
+  try {
+    res = await fetch(path, {
     method: opts.method ?? 'GET',
     credentials: 'include',
     headers: {
@@ -54,7 +56,10 @@ export async function api<T = unknown>(path: string, opts: { method?: string; bo
       ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
     },
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
+    });
+  } catch {
+    throw new ApiError(0, t('common.errOffline'), null);
+  }
   if (res.status === 401 && opts.retry !== false && !path.startsWith('/api/auth/')) {
     if (await refresh()) return api<T>(path, { ...opts, retry: false });
     accessToken = null;
@@ -63,12 +68,32 @@ export async function api<T = unknown>(path: string, opts: { method?: string; bo
   const text = await res.text();
   const data = text ? safeJson(text) : null;
   if (!res.ok) {
-    // Server errors carry a request ID: show it so the user can quote it and support can find the log line.
-    const rid = res.status >= 500 ? (res.headers.get('X-Request-Id') ?? (data as { requestId?: string } | null)?.requestId) : null;
-    const msg = (extractMessage(data) ?? `Request failed (${res.status})`) + (rid ? ` (request ID ${rid})` : '');
-    throw new ApiError(res.status, msg, data);
+    throw new ApiError(res.status, errorText(res, data), data);
   }
   return data as T;
+}
+
+/**
+ * One plain sentence for the person using the screen. The server's own message is used when it is
+ * written for people (4xx); otherwise a short message by status. Server errors add a short support
+ * code (the start of the request ID) so support can find the log line.
+ */
+function errorText(res: Response, data: unknown): string {
+  const s = res.status;
+  if (s >= 500 || s === 0) {
+    const rid = res.headers.get('X-Request-Id') ?? (data as { requestId?: string } | null)?.requestId;
+    // 502/503/504 come from the proxy when the API is restarting or unreachable.
+    const base = s >= 502 && s <= 504 && !rid ? t('common.errOffline') : t('common.errServer');
+    return rid ? `${base} ${t('common.errSupportCode', { code: String(rid).slice(0, 8) })}` : base;
+  }
+  if (s === 429) return t('common.errTooMany');
+  const msg = extractMessage(data);
+  // Framework defaults such as "Forbidden resource", "Cannot GET /api/x" or "ThrottlerException" are not for people.
+  const technical = !msg || /^(Forbidden resource|Not Found|Cannot (GET|POST|PUT|PATCH|DELETE) |Bad Request|Unauthorized|ThrottlerException|Internal server error)/i.test(msg);
+  if (!technical) return msg;
+  if (s === 403) return t('common.errForbidden');
+  if (s === 404) return t('common.errNotFound');
+  return t('common.errGeneric');
 }
 
 function safeJson(t: string) {

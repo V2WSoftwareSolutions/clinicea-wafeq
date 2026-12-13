@@ -70,7 +70,7 @@ export class MappingService {
   /** Replaces each list that is sent, in one transaction. */
   async replace(tenantId: string, dto: MappingsInput) {
     const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { country: true } });
-    if (!tenant) throw new NotFoundException('Clinic not found');
+    if (!tenant) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
     await this.prisma.$transaction(async (tx) => {
       if (dto.clinics) {
         await tx.clinicMapping.deleteMany({ where: { tenantId } });

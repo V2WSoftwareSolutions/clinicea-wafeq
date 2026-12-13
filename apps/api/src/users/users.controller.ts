@@ -32,23 +32,16 @@ export class UsersController {
   @Get()
   @RequirePermission('superadmin')
   async list() {
-    const users = await this.prisma.user.findMany({ include: { memberships: { include: { tenant: { select: { name: true } } } } }, orderBy: { email: 'asc' } });
-    return users.map((u) => ({
-      id: u.id,
-      email: u.email,
-      name: u.name,
-      isSuperAdmin: u.isSuperAdmin,
-      isActive: u.isActive,
-      lastLoginAt: u.lastLoginAt,
-      memberships: u.memberships.map((m) => ({ tenantId: m.tenantId, tenant: m.tenant.name, role: m.role })),
-    }));
+    // Super Admin accounts only: a clinic's users belong to that clinic and are managed by its Clinic Admin.
+    const users = await this.prisma.user.findMany({ where: { isSuperAdmin: true }, orderBy: { email: 'asc' } });
+    return users.map((u) => ({ id: u.id, email: u.email, name: u.name, isSuperAdmin: u.isSuperAdmin, isActive: u.isActive, lastLoginAt: u.lastLoginAt }));
   }
 
   @Post()
   @RequirePermission('superadmin')
   async create(@Body() dto: CreateUserDto, @Req() req: AuthedRequest) {
     const email = dto.email.toLowerCase().trim();
-    if (await this.prisma.user.findUnique({ where: { email } })) throw new BadRequestException('A user with this email exists');
+    if (await this.prisma.user.findUnique({ where: { email } })) throw new BadRequestException('Someone with this email already has an account.');
     const u = await this.prisma.user.create({ data: { email, name: dto.name, isSuperAdmin: !!dto.isSuperAdmin, passwordHash: await AuthService.hashPassword(dto.password) } });
     await this.audit.record('user.created', { actor: actorOf(req), target: email, details: { isSuperAdmin: !!dto.isSuperAdmin } });
     return { id: u.id, email: u.email };

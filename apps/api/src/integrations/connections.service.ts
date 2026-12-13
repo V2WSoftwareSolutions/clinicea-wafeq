@@ -274,7 +274,7 @@ export class ConnectionsService {
 
   private async ensureTenant(tenantId: string) {
     const t = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
-    if (!t) throw new NotFoundException('Clinic not found');
+    if (!t) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
     return t;
   }
 }

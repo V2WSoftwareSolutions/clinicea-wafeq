@@ -269,7 +269,7 @@ export class ReconciliationService {
 
   async setClosing(tenantId: string, clinicId: string, date: string, v: { bills?: number | null; payments?: number | null; refunds?: number | null }, actor: Actor) {
     const clinic = await this.prisma.clinicMapping.findUnique({ where: { tenantId_cliniceaClinicId: { tenantId, cliniceaClinicId: clinicId } } });
-    if (!clinic) throw new NotFoundException('Clinic not found');
+    if (!clinic) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
     const day = new Date(date + 'T00:00:00Z');
     const data = { closingBills: v.bills ?? null, closingPayments: v.payments ?? null, closingRefunds: v.refunds ?? null };
     await this.prisma.reconciliationDay.upsert({

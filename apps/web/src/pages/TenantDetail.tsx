@@ -96,10 +96,13 @@ export function TenantDetailPage() {
   const { data: tenant, reload, error } = useApi<Tenant>(`/api/tenants/${tenantId}`);
   const { data: ready, reload: reloadReady } = useApi<Readiness>(`/api/tenants/${tenantId}/readiness`);
   const [params, setParams] = useSearchParams();
-  const tab = TAB_IDS.includes(params.get('tab') ?? '') ? (params.get('tab') as string) : 'setup';
+  const seesData = useSeesData(tenantId);
+  // Tools act on the clinic's bills (poll, re-sync) and lead to the Sync monitor: members only.
+  const tabIds = seesData ? TAB_IDS : TAB_IDS.filter((x) => x !== 'tools');
+  const tab = tabIds.includes(params.get('tab') ?? '') ? (params.get('tab') as string) : 'setup';
   const setTab = (id: string) => setParams((p) => (p.set('tab', id), p), { replace: true });
   const editable = canConfigure(tenantId);
-  const seesData = useSeesData(tenantId);
+  const clinicAdmin = !!me?.memberships.some((m) => m.tenantId === tenantId && m.role === 'TENANT_ADMIN');
   const refresh = () => {
     reload();
     reloadReady();
@@ -125,13 +128,13 @@ export function TenantDetailPage() {
           { id: 'mappings', label: t('tabMappings') },
           { id: 'settings', label: t('tabSettings') },
           { id: 'users', label: t('tabUsers') },
-          { id: 'tools', label: t('tabTools') },
+          ...(seesData ? [{ id: 'tools', label: t('tabTools') }] : []),
         ]}
       />
       {tab === 'setup' && <Setup tenant={tenant} ready={ready} editable={editable} onChange={refresh} onGo={setTab} />}
       {tab === 'mappings' && <Mappings onGo={setTab} tenantId={tenant.id} editable={editable} syncPurchases={!!tenant.settings?.syncPurchases} uae={(tenant.country ?? 'AE') === 'AE'} onSaved={refresh} />}
       {tab === 'settings' && <SettingsTab tenant={tenant} ready={ready} editable={editable} superAdmin={!!me?.isSuperAdmin} onSaved={refresh} />}
-      {tab === 'users' && <Users tenantId={tenant.id} editable={editable} />}
+      {tab === 'users' && (seesData ? <Users tenantId={tenant.id} manage={clinicAdmin} /> : editable && <AddClinicAdmin tenantId={tenant.id} />)}
       {tab === 'tools' && <Tools tenantId={tenant.id} />}
     </div>
   );
@@ -983,7 +986,47 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
 
 // ---------------------------------------------------------------- users
 
-function Users({ tenantId, editable }: { tenantId: string; editable: boolean }) {
+/**
+ * A Super Admin does not see who uses a clinic (names, emails, sign-ins are the clinic's data). They
+ * only hand the clinic to its Clinic Admin, who then manages everyone else on this tab.
+ */
+function AddClinicAdmin({ tenantId }: { tenantId: string }) {
+  const t = useT(NS);
+  const [f, setF] = useState({ email: '', name: '', password: '' });
+  const [added, setAdded] = useState<string | null>(null);
+  const act = useAction();
+  return (
+    <Card title={t('usersSaTitle')}>
+      <div className="stack">
+        <p className="muted" style={{ margin: 0 }}>{t('usersSaIntro')}</p>
+        {act.error && <Alert tone="bad">{act.error}</Alert>}
+        {added && <Alert tone="good">{t('usersSaAdded', { email: added })}</Alert>}
+        <div className="grid grid-2">
+          <Field label={t('usersEmail')}>
+            <Input type="email" dir="ltr" value={f.email} onChange={(e) => setF({ ...f, email: e.target.value })} />
+          </Field>
+          <Field label={t('usersName')} hint={t('usersNameHint')}>
+            <Input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
+          </Field>
+          <Field label={t('usersPassword')} hint={t('usersPasswordHint')}>
+            <Input type="password" dir="ltr" autoComplete="new-password" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} />
+          </Field>
+        </div>
+        <div>
+          <Button variant="primary" disabled={act.busy || !f.email} onClick={() => act.run(async () => {
+            await api(`/api/tenants/${tenantId}/members`, { method: 'POST', body: { email: f.email, role: 'TENANT_ADMIN', name: f.name || undefined, password: f.password || undefined } });
+            setAdded(f.email.trim());
+            setF({ email: '', name: '', password: '' });
+          })}>
+            {t('usersSaAdd')}
+          </Button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function Users({ tenantId, manage }: { tenantId: string; manage: boolean }) {
   const t = useT(NS);
   const { data, reload } = useApi<{ userId: string; email: string; name: string; role: string; isActive: boolean; lastLoginAt: string | null }[]>(`/api/tenants/${tenantId}/members`);
   const [f, setF] = useState({ email: '', name: '', password: '', role: 'SUPPORT' });
@@ -1013,7 +1056,7 @@ function Users({ tenantId, editable }: { tenantId: string; editable: boolean }) 
                   <td>{u.role === 'TENANT_ADMIN' ? t('common.role.tenantAdmin') : t('common.role.support')}</td>
                   <td className="muted">{timeAgo(u.lastLoginAt)}</td>
                   <td className="right">
-                    {editable && (
+                    {manage && (
                       <Button size="sm" variant="danger" onClick={() => confirm(t('usersConfirmRemove', { email: u.email })) && act.run(async () => (await api(`/api/tenants/${tenantId}/members/${u.userId}`, { method: 'DELETE' }), reload()))}>
                         {t('usersRemove')}
                       </Button>
@@ -1025,7 +1068,7 @@ function Users({ tenantId, editable }: { tenantId: string; editable: boolean }) 
           </table>
         )}
       </Card>
-      {editable && (
+      {manage && (
         <Card title={t('usersAddTitle')}>
           <div className="stack">
             {act.error && <Alert tone="bad">{act.error}</Alert>}

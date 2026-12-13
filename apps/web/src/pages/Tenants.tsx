@@ -14,8 +14,9 @@ interface TenantRow {
   clinicea: string;
   wafeq: string;
   wafeqOrganization: string | null;
-  pending: number;
-  failed: number;
+  /** Sync counts are clinic data: null for clinics the user is not a member of (a Super Admin). */
+  pending: number | null;
+  failed: number | null;
   lastSuccessAt: string | null;
 }
 
@@ -27,6 +28,7 @@ export function TenantsPage() {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ name: '', legalName: '', trn: '', contactEmail: '' });
   const act = useAction();
+  const showCounts = !!data?.some((r) => r.pending !== null);
 
   const create = () =>
     act.run(async () => {
@@ -58,9 +60,9 @@ export function TenantsPage() {
                   <th>{t('col.clinicea')}</th>
                   <th>{t('col.wafeq')}</th>
                   <th>{t('col.sync')}</th>
-                  <th className="num">{t('col.pending')}</th>
-                  <th className="num">{t('col.failed')}</th>
-                  <th>{t('col.lastSuccess')}</th>
+                  {showCounts && <th className="num">{t('col.pending')}</th>}
+                  {showCounts && <th className="num">{t('col.failed')}</th>}
+                  {showCounts && <th>{t('col.lastSuccess')}</th>}
                 </tr>
               </thead>
               <tbody>
@@ -82,9 +84,9 @@ export function TenantsPage() {
                       <Badge status={row.wafeq} />
                     </td>
                     <td>{row.syncEnabled ? <Badge status="ACTIVE" label={t('sync.on')} /> : <Badge status="NOT_CONFIGURED" label={t('sync.off')} />}</td>
-                    <td className="num">{row.pending}</td>
-                    <td className="num">{row.failed}</td>
-                    <td className="muted">{timeAgo(row.lastSuccessAt)}</td>
+                    {showCounts && <td className="num">{row.pending ?? '—'}</td>}
+                    {showCounts && <td className="num">{row.failed ?? '—'}</td>}
+                    {showCounts && <td className="muted">{row.pending === null ? '—' : timeAgo(row.lastSuccessAt)}</td>}
                   </tr>
                 ))}
               </tbody>

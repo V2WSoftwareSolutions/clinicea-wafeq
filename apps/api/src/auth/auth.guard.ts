@@ -25,20 +25,20 @@ export class AuthGuard implements CanActivate {
     const req = ctx.switchToHttp().getRequest<AuthedRequest>();
     const header = req.headers.authorization ?? '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : undefined;
-    if (!token) throw new UnauthorizedException('Missing access token');
+    if (!token) throw new UnauthorizedException('Please sign in.');
 
     let payload: { sub: string };
     try {
       payload = await this.jwt.verifyAsync(token);
     } catch {
-      throw new UnauthorizedException('Invalid or expired access token');
+      throw new UnauthorizedException('Your session has ended. Please sign in again.');
     }
 
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
       include: { memberships: { select: { tenantId: true, role: true } } },
     });
-    if (!user || !user.isActive) throw new UnauthorizedException('User is not active');
+    if (!user || !user.isActive) throw new UnauthorizedException('This account is switched off. Ask your administrator.');
     addLogContext({ userId: user.id });
     req.user = {
       id: user.id,
@@ -51,7 +51,7 @@ export class AuthGuard implements CanActivate {
     const permission = this.reflector.getAllAndOverride<Permission>(PERMISSION, [ctx.getHandler(), ctx.getClass()]);
     if (!permission) return true;
     if (permission === 'superadmin') {
-      if (!req.user.isSuperAdmin) throw new ForbiddenException('Super Admin only');
+      if (!req.user.isSuperAdmin) throw new ForbiddenException('Only a Super Admin can do this.');
       return true;
     }
     const tenantId = (req.params?.tenantId as string | undefined) ?? (req.query?.tenantId as string | undefined);
@@ -63,9 +63,9 @@ export class AuthGuard implements CanActivate {
       return true;
     }
     // A Super Admin reaches every clinic's configuration, never its data (view / operate).
-    const configuresAsSuperAdmin = req.user.isSuperAdmin && ['people', 'people-view', 'config-view', 'configure', 'setup'].includes(permission);
-    if (!configuresAsSuperAdmin && !can(req.user, tenantId, 'view')) throw new NotFoundException('Clinic not found');
-    if (!can(req.user, tenantId, permission)) throw new ForbiddenException('Your role does not allow this action');
+    const configuresAsSuperAdmin = req.user.isSuperAdmin && ['config-view', 'configure', 'invite'].includes(permission);
+    if (!configuresAsSuperAdmin && !can(req.user, tenantId, 'view')) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
+    if (!can(req.user, tenantId, permission)) throw new ForbiddenException('You don’t have permission to do this. Ask your Clinic Admin.');
     return true;
   }
 }

@@ -71,7 +71,7 @@ export class AllExceptionsFilter extends BaseExceptionFilter {
     }
     this.log.error({ msg: `Unhandled error on ${req.method} ${maskPath(req.originalUrl)}`, err: exception instanceof Error ? exception : new Error(String(exception)) });
     const status = exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
-    res.status(status).json({ statusCode: status, message: 'Something went wrong. Quote this request ID to support.', requestId });
+    res.status(status).json({ statusCode: status, message: 'Something went wrong. Please try again in a minute.', requestId });
   }
 }
 

@@ -1,7 +1,7 @@
 import { createParamDecorator, ExecutionContext, SetMetadata } from '@nestjs/common';
 import type { Request } from 'express';
 
-export type Permission = 'view' | 'operate' | 'configure' | 'superadmin' | 'people' | 'people-view' | 'config-view' | 'setup';
+export type Permission = 'view' | 'operate' | 'configure' | 'superadmin' | 'people' | 'people-view' | 'config-view' | 'invite';
 
 export interface AuthUser {
   id: string;
@@ -20,12 +20,12 @@ export const PERMISSION = 'permission';
 /**
  * Tenant-scoped permission. The tenant comes from the :tenantId route param (or ?tenantId=).
  *  view        members of that clinic: its DATA (bills, payments, jobs, reconciliation, stock values)
- *  operate     members: act on its data (retry, dismiss, reconcile, post journals)
+ *  operate     members: act on its data (poll now, re-sync, retry, dismiss, reconcile, post journals)
+ *  people-view members: list the clinic's users
+ *  people      Tenant Admin: add users with any role, or remove them
  *  config-view Super Admin, members: its CONFIGURATION (details, connections, mappings, settings)
  *  configure   Super Admin, Tenant Admin: change the configuration
- *  setup       Super Admin, members: setup tools (poll now, re-sync one bill)
- *  people      Super Admin, Tenant Admin (add or remove a clinic's users)
- *  people-view Super Admin, any member (list a clinic's users)
+ *  invite      Super Admin, Tenant Admin: add a user (a Super Admin may add Clinic Admins only)
  *  superadmin  Super Admin only
  * A Super Admin configures every clinic but sees no clinic's data unless also a member of it.
  */
@@ -47,8 +47,9 @@ export function accessibleTenantIds(user: AuthUser): string[] | null {
 export function can(user: AuthUser, tenantId: string, p: Permission): boolean {
   if (p === 'superadmin') return user.isSuperAdmin;
   const m = user.memberships.find((x) => x.tenantId === tenantId);
-  if (p === 'people' || p === 'configure') return user.isSuperAdmin || m?.role === 'TENANT_ADMIN';
-  if (p === 'people-view' || p === 'config-view' || p === 'setup') return user.isSuperAdmin || !!m;
+  if (p === 'configure' || p === 'invite') return user.isSuperAdmin || m?.role === 'TENANT_ADMIN';
+  if (p === 'config-view') return user.isSuperAdmin || !!m;
+  if (p === 'people') return m?.role === 'TENANT_ADMIN';
   if (!m) return false;
   return true;
 }

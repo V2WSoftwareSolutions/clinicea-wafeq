@@ -25,12 +25,13 @@ function Gate() {
   const t = useT('common');
   if (loading) return <div className="boot muted">{t('loading')}</div>;
   if (!me) return <LoginPage />;
+  const ownClinic = !me.isSuperAdmin && me.memberships.length === 1 ? me.memberships[0]!.tenantId : null;
   return (
     <Routes>
       <Route element={<Layout />}>
         {/* Clinic records are for clinic members only; a Super Admin who is not one manages clinics. */}
         <Route index element={seesClinicData ? <OverviewPage /> : <Navigate to="/tenants" replace />} />
-        <Route path="tenants" element={<TenantsPage />} />
+        <Route path="tenants" element={ownClinic ? <Navigate to={`/tenants/${ownClinic}`} replace /> : <TenantsPage />} />
         <Route path="tenants/:tenantId" element={<TenantDetailPage />} />
         <Route path="monitor" element={seesClinicData ? <MonitorPage /> : <Navigate to="/tenants" replace />} />
         <Route path="reconciliation" element={seesClinicData ? <ReconciliationPage /> : <Navigate to="/tenants" replace />} />

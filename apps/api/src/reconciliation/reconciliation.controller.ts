@@ -12,7 +12,7 @@ class ClosingDto {
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 function checkDate(d: string) {
-  if (!DATE.test(d)) throw new BadRequestException('Dates are YYYY-MM-DD');
+  if (!DATE.test(d)) throw new BadRequestException('Choose a valid date.');
   return d;
 }
 

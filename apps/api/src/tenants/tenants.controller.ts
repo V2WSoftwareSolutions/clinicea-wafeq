@@ -1,9 +1,9 @@
-import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Put, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, NotFoundException, Param, Patch, Post, Put, Req } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import { IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { AuditService } from '../audit/audit.service';
 import { AuthService } from '../auth/auth.service';
-import { accessibleTenantIds, actorOf, AuthedRequest, AuthUser, CurrentUser, RequirePermission } from '../auth/auth.types';
+import { accessibleTenantIds, actorOf, AuthedRequest, AuthUser, can, CurrentUser, RequirePermission } from '../auth/auth.types';
 import { PrismaService } from '../common/prisma.service';
 import { ConnectionsService } from '../integrations/connections.service';
 import { JobsService } from '../sync/jobs.service';
@@ -93,15 +93,18 @@ export class TenantsController {
 
   @Get()
   async list(@CurrentUser() user: AuthUser) {
-    // Super Admins see every clinic in this list (status and counts only); others see their own.
-    const ids = user.isSuperAdmin ? null : accessibleTenantIds(user);
+    // Super Admins see every clinic in this list; others see their own. Sync counts are clinic data,
+    // so they are given only for clinics the user is a member of (null otherwise).
+    const member = new Set(accessibleTenantIds(user) ?? []);
+    const ids = user.isSuperAdmin ? null : [...member];
     const tenants = await this.prisma.tenant.findMany({
       where: ids ? { id: { in: ids } } : {},
       include: { settings: true, clinicea: true, wafeq: true },
       orderBy: { name: 'asc' },
     });
-    const counts = await this.prisma.syncJob.groupBy({ by: ['tenantId', 'status'], where: { tenantId: { in: tenants.map((t) => t.id) } }, _count: true });
-    const last = await this.prisma.syncJob.groupBy({ by: ['tenantId'], where: { tenantId: { in: tenants.map((t) => t.id) }, status: 'SUCCEEDED' }, _max: { finishedAt: true } });
+    const visible = tenants.filter((t) => member.has(t.id)).map((t) => t.id);
+    const counts = await this.prisma.syncJob.groupBy({ by: ['tenantId', 'status'], where: { tenantId: { in: visible } }, _count: true });
+    const last = await this.prisma.syncJob.groupBy({ by: ['tenantId'], where: { tenantId: { in: visible }, status: 'SUCCEEDED' }, _max: { finishedAt: true } });
     return tenants.map((t) => ({
       id: t.id,
       name: t.name,
@@ -110,16 +113,16 @@ export class TenantsController {
       clinicea: t.clinicea?.status ?? 'NOT_CONFIGURED',
       wafeq: t.wafeq?.status ?? 'NOT_CONFIGURED',
       wafeqOrganization: t.wafeq?.organizationName ?? null,
-      pending: counts.filter((c) => c.tenantId === t.id && ['PENDING', 'RUNNING', 'WAITING_DEPENDENCY'].includes(c.status)).reduce((s, c) => s + c._count, 0),
-      failed: counts.filter((c) => c.tenantId === t.id && ['FAILED', 'DEAD'].includes(c.status)).reduce((s, c) => s + c._count, 0),
-      lastSuccessAt: last.find((l) => l.tenantId === t.id)?._max.finishedAt ?? null,
+      pending: member.has(t.id) ? counts.filter((c) => c.tenantId === t.id && ['PENDING', 'RUNNING', 'WAITING_DEPENDENCY'].includes(c.status)).reduce((s, c) => s + c._count, 0) : null,
+      failed: member.has(t.id) ? counts.filter((c) => c.tenantId === t.id && ['FAILED', 'DEAD'].includes(c.status)).reduce((s, c) => s + c._count, 0) : null,
+      lastSuccessAt: member.has(t.id) ? (last.find((l) => l.tenantId === t.id)?._max.finishedAt ?? null) : null,
     }));
   }
 
   @Post()
   @RequirePermission('superadmin')
   async create(@Body() dto: CreateTenantDto, @Req() req: AuthedRequest) {
-    if (dto.timezone !== undefined && !isTimezone(dto.timezone)) throw new BadRequestException(`Unknown timezone "${dto.timezone}". Use a name such as Asia/Dubai.`);
+    if (dto.timezone !== undefined && !isTimezone(dto.timezone)) throw new BadRequestException(`Choose a timezone from the list, for example Asia/Dubai.`);
     const t = await this.prisma.tenant.create({
       data: { ...dto, settings: { create: { syncStartDate: new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00Z') } } },
     });
@@ -131,16 +134,16 @@ export class TenantsController {
   @RequirePermission('config-view')
   async get(@Param('tenantId') tenantId: string) {
     const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, include: { settings: true } });
-    if (!t) throw new NotFoundException('Clinic not found');
+    if (!t) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
     return { ...t, connections: await this.connections.view(tenantId) };
   }
 
   @Patch(':tenantId')
   @RequirePermission('configure')
   async update(@Param('tenantId') tenantId: string, @Body() dto: UpdateTenantDto, @Req() req: AuthedRequest) {
-    if (dto.timezone !== undefined && !isTimezone(dto.timezone)) throw new BadRequestException(`Unknown timezone "${dto.timezone}". Use a name such as Asia/Dubai.`);
+    if (dto.timezone !== undefined && !isTimezone(dto.timezone)) throw new BadRequestException(`Choose a timezone from the list, for example Asia/Dubai.`);
     const before = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
-    if (!before) throw new NotFoundException('Clinic not found');
+    if (!before) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
     const t = await this.prisma.tenant.update({ where: { id: tenantId }, data: { ...dto, trn: dto.trn === '' ? null : dto.trn } });
     let redated: Awaited<ReturnType<typeof redateSnapshots>> | undefined;
     if (dto.timezone && dto.timezone !== before.timezone) redated = await redateSnapshots(this.prisma, tenantId, dto.timezone);
@@ -263,23 +266,23 @@ export class TenantsController {
 
   /** Last poll and when the scheduler will next poll this clinic (each poll, manual or not, restarts the interval). */
   @Get(':tenantId/sync/poll-timing')
-  @RequirePermission('config-view')
+  @RequirePermission('view')
   pollTiming(@Param('tenantId') tenantId: string) {
     return this.polling.pollTiming(tenantId);
   }
 
   // ---------------- manual poll
   @Post(':tenantId/sync/poll-now')
-  @RequirePermission('setup')
+  @RequirePermission('operate')
   async pollNow(@Param('tenantId') tenantId: string, @Req() req: AuthedRequest) {
     await this.audit.record('sync.poll_now', { tenantId, actor: actorOf(req) });
     return this.polling.pollTenant(tenantId);
   }
 
   @Post(':tenantId/sync/bill/:billId')
-  @RequirePermission('setup')
+  @RequirePermission('operate')
   async syncBill(@Param('tenantId') tenantId: string, @Param('billId') billId: string, @Req() req: AuthedRequest) {
-    if (!GUID.test(billId)) throw new BadRequestException('Invalid bill ID: Clinicea bill IDs are GUIDs');
+    if (!GUID.test(billId)) throw new BadRequestException('That bill ID is not valid. Use the invoice number instead.');
     await this.audit.record('sync.bill_requested', { tenantId, actor: actorOf(req), target: billId });
     const r = await this.jobs.enqueue(tenantId, 'BILL', billId, 'MANUAL');
     return { jobId: r.job.id, created: r.created };
@@ -290,7 +293,7 @@ export class TenantsController {
    * is matched against bills already read from Clinicea (polling and webhooks store each one).
    */
   @Post(':tenantId/sync/bill')
-  @RequirePermission('setup')
+  @RequirePermission('operate')
   async syncBillByRef(@Param('tenantId') tenantId: string, @Body() dto: BillRefDto, @Req() req: AuthedRequest) {
     const ref = dto.ref.trim();
     let billId = GUID.test(ref) ? ref : null;
@@ -300,7 +303,7 @@ export class TenantsController {
       billId = snap?.cliniceaId ?? link?.cliniceaId ?? null;
     }
     if (!billId || !GUID.test(billId)) {
-      throw new BadRequestException(`No bill "${ref}" has been read from Clinicea yet. Use Poll now first, or paste the Clinicea bill ID.`);
+      throw new BadRequestException(`Invoice ${ref} was not found. Click Poll now, wait a minute, then try again.`);
     }
     await this.audit.record('sync.bill_requested', { tenantId, actor: actorOf(req), target: billId, details: { ref } });
     const r = await this.jobs.enqueue(tenantId, 'BILL', billId, 'MANUAL');
@@ -316,12 +319,17 @@ export class TenantsController {
   }
 
   @Post(':tenantId/members')
-  @RequirePermission('people')
+  @RequirePermission('invite')
   async addMember(@Param('tenantId') tenantId: string, @Body() dto: MemberDto, @Req() req: AuthedRequest) {
+    const actor = req.user as AuthUser;
+    // A Super Admin who is not this clinic's admin can only hand the clinic to a Clinic Admin.
+    if (!can(actor, tenantId, 'people') && dto.role !== 'TENANT_ADMIN') throw new ForbiddenException('A Super Admin can add Clinic Admins only.');
     const email = dto.email.toLowerCase().trim();
     let user = await this.prisma.user.findUnique({ where: { email } });
+    // Super Admins reach every clinic's configuration already; membership would also show them its data.
+    if (user?.isSuperAdmin) throw new BadRequestException('This email belongs to a Super Admin, who can’t be added to a clinic.');
     if (!user) {
-      if (!dto.password || !dto.name) throw new BadRequestException('New users need a name and an initial password (10+ characters)');
+      if (!dto.password || !dto.name) throw new BadRequestException('This person is new to Clinic Sync. Enter their name and an initial password of at least 10 characters.');
       user = await this.prisma.user.create({ data: { email, name: dto.name, passwordHash: await AuthService.hashPassword(dto.password) } });
     }
     await this.prisma.tenantUser.upsert({

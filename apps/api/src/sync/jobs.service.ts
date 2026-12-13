@@ -375,7 +375,7 @@ export class JobsService {
 
   async retry(tenantIds: string[] | null, jobId: string, actor: Actor) {
     const job = await this.prisma.syncJob.findUnique({ where: { id: jobId } });
-    if (!job || (tenantIds && !tenantIds.includes(job.tenantId))) throw new NotFoundException('Job not found');
+    if (!job || (tenantIds && !tenantIds.includes(job.tenantId))) throw new NotFoundException('This item no longer exists. Refresh the page.');
     // SKIPPED too: a record skipped on purpose (start date, not synced) can be re-run once the reason is fixed.
     if (!['FAILED', 'DEAD', 'WAITING_DEPENDENCY', 'PENDING', 'SKIPPED'].includes(job.status)) return { ok: false, message: `Job is ${job.status.toLowerCase()}` };
     const live = await this.prisma.syncJob.findFirst({ where: { tenantId: job.tenantId, entity: job.entity, cliniceaId: job.cliniceaId, activeLock: '1', NOT: { id: job.id } } });
@@ -396,7 +396,7 @@ export class JobsService {
    */
   async dismiss(tenantIds: string[] | null, jobId: string, reason: string, actor: Actor) {
     const job = await this.prisma.syncJob.findUnique({ where: { id: jobId } });
-    if (!job || (tenantIds && !tenantIds.includes(job.tenantId))) throw new NotFoundException('Job not found');
+    if (!job || (tenantIds && !tenantIds.includes(job.tenantId))) throw new NotFoundException('This item no longer exists. Refresh the page.');
     if (!['FAILED', 'DEAD', 'WAITING_DEPENDENCY', 'PENDING'].includes(job.status)) return { ok: false, message: `Job is ${job.status.toLowerCase()}` };
     const who = actor.email ?? 'a user';
     await this.prisma.syncJob.update({

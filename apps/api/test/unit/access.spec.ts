@@ -11,8 +11,11 @@ describe('access rules', () => {
     for (const p of ['view', 'operate'] as const) expect(can(superAdmin, 'c1', p)).toBe(false);
     expect(accessibleTenantIds(superAdmin)).toEqual([]);
   });
-  it('a Super Admin sees and changes any clinic’s configuration, people and status', () => {
-    for (const p of ['config-view', 'configure', 'setup', 'people', 'people-view', 'superadmin'] as const) expect(can(superAdmin, 'c1', p)).toBe(true);
+  it('a Super Admin sees and changes any clinic’s configuration and status, and can add its Clinic Admin', () => {
+    for (const p of ['config-view', 'configure', 'invite', 'superadmin'] as const) expect(can(superAdmin, 'c1', p)).toBe(true);
+  });
+  it('a Super Admin does not see or manage a clinic’s users, nor run its sync tools', () => {
+    for (const p of ['people', 'people-view', 'operate', 'view'] as const) expect(can(superAdmin, 'c1', p)).toBe(false);
   });
   it('a Super Admin who is also a member sees that clinic only', () => {
     expect(can(superMember, 'c1', 'configure')).toBe(true);
@@ -25,7 +28,9 @@ describe('access rules', () => {
     expect(can(support, 'c1', 'view')).toBe(true);
     expect(can(support, 'c1', 'configure')).toBe(false);
     expect(can(support, 'c1', 'config-view')).toBe(true);
-    expect(can(support, 'c1', 'setup')).toBe(true);
+    expect(can(support, 'c1', 'operate')).toBe(true);
+    expect(can(support, 'c1', 'invite')).toBe(false);
+    expect(can(clinicAdmin, 'c1', 'invite')).toBe(true);
     expect(can(support, 'c1', 'people')).toBe(false);
     expect(can(support, 'c1', 'people-view')).toBe(true);
     expect(can(clinicAdmin, 'c2', 'view')).toBe(false);

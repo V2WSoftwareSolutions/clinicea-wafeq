@@ -17,7 +17,7 @@ class DismissDto {
 function scope(user: AuthUser, tenantId?: string) {
   const ids = accessibleTenantIds(user);
   if (tenantId) {
-    if (ids && !ids.includes(tenantId)) throw new NotFoundException('Clinic not found');
+    if (ids && !ids.includes(tenantId)) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
     return { tenantId };
   }
   return ids ? { tenantId: { in: ids } } : {};
@@ -138,7 +138,7 @@ export class MonitoringController {
   async detail(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     const job = await this.prisma.syncJob.findUnique({ where: { id }, include: { attemptsLog: { orderBy: { startedAt: 'desc' } }, tenant: { select: { name: true } } } });
     const ids = accessibleTenantIds(user);
-    if (!job || (ids && !ids.includes(job.tenantId))) throw new NotFoundException('Job not found');
+    if (!job || (ids && !ids.includes(job.tenantId))) throw new NotFoundException('This item no longer exists. Refresh the page.');
     const [snapshot, links, events] = await Promise.all([
       this.prisma.sourceSnapshot.findUnique({ where: { tenantId_kind_cliniceaId: { tenantId: job.tenantId, kind: job.entity === 'PAYMENT' ? 'PAYMENT' : 'BILL', cliniceaId: job.cliniceaId } } }),
       this.prisma.externalLink.findMany({ where: { tenantId: job.tenantId, OR: [{ cliniceaId: job.cliniceaId }, { cliniceaId: { startsWith: job.cliniceaId + ':' } }] } }),
@@ -155,7 +155,7 @@ export class MonitoringController {
    */
   @Get('trace')
   async trace(@CurrentUser() user: AuthUser, @Query('tenantId') tenantId: string, @Query('q') q: string) {
-    if (!tenantId || !q?.trim()) throw new BadRequestException('tenantId and q are required');
+    if (!tenantId || !q?.trim()) throw new BadRequestException('Choose a clinic and type what to search for.');
     const where = scope(user, tenantId) as { tenantId: string };
     const term = q.trim();
     const [jobHits, linkHits, snapHits] = await Promise.all([
@@ -198,7 +198,7 @@ export class MonitoringController {
   async retry(@CurrentUser() user: AuthUser, @Param('id') id: string, @Req() req: AuthedRequest) {
     const job = await this.prisma.syncJob.findUnique({ where: { id }, select: { tenantId: true } });
     const ids = accessibleTenantIds(user);
-    if (!job || (ids && !ids.includes(job.tenantId))) throw new NotFoundException('Job not found');
+    if (!job || (ids && !ids.includes(job.tenantId))) throw new NotFoundException('This item no longer exists. Refresh the page.');
     return this.jobs.retry(ids, id, actorOf(req));
   }
 
@@ -234,7 +234,7 @@ export class MonitoringController {
     if (!canSeeAudit) throw new BadRequestException('The audit log is for Clinic Admins');
     const where: Record<string, unknown> = {};
     if (tenantId) {
-      if (ids && !ids.includes(tenantId)) throw new NotFoundException('Clinic not found');
+      if (ids && !ids.includes(tenantId)) throw new NotFoundException('This clinic was not found, or you don’t have access to it.');
       where.tenantId = tenantId;
     } else if (ids) {
       where.tenantId = { in: user.memberships.filter((m) => m.role === 'TENANT_ADMIN').map((m) => m.tenantId) };

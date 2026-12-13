@@ -31,6 +31,8 @@ export function Layout() {
   const loc = useLocation();
   useEffect(() => setOpen(false), [loc.pathname]);
 
+  // Someone who works for one clinic goes straight to it; a list of one is an extra click.
+  const ownClinic = !me?.isSuperAdmin && me?.memberships.length === 1 ? me.memberships[0]!.tenantId : null;
   const role = me?.isSuperAdmin ? t('role.superAdmin') : me?.memberships.some((m) => m.role === 'TENANT_ADMIN') ? t('role.tenantAdmin') : t('role.support');
   const initials = (me?.name || me?.email || '?')
     .split(/[\s@.]+/)
@@ -55,7 +57,7 @@ export function Layout() {
               {t('nav.overview')}
             </NavItem>
           )}
-          <NavItem to="/tenants" icon={I.clinics}>
+          <NavItem to={ownClinic ? `/tenants/${ownClinic}` : '/tenants'} icon={I.clinics}>
             {t('nav.clinics')}
           </NavItem>
           {seesClinicData && (
