@@ -146,3 +146,87 @@ export function purchaseLookupsFrom(vouchers: (CliniceaVoucher | null | undefine
     purchaseTaxes: taxNames.map((n) => ({ key: `name:${n}`, name: n, rate: Number(/(\d+(?:\.\d+)?)\s*%/.exec(n)?.[1] ?? 0) })),
   };
 }
+
+/** Mappings as saved (database rows reduced to their inputs). */
+export interface SavedMappings {
+  clinics: ClinicRowInput[];
+  taxes: { cliniceaTaxId: string; cliniceaName: string; ratePercent: number; wafeqTaxRateId: string }[];
+  income: IncomeRowInput[];
+  paymentModes: { paymentMode: string; wafeqAccountId: string }[];
+  purchaseTaxes: PurchaseTaxRowInput[];
+}
+type Option = { id: string; label: string; rate?: number };
+
+/**
+ * The mappings that have only one sensible answer, for fields still empty. Never overwrites, and
+ * leaves every real accounting choice alone: a 0% tax (zero-rated, exempt or reverse charge), card
+ * and bank payment modes, "No VAT", expense accounts. Returns only the lists it changed.
+ */
+export function autoMappings(
+  saved: SavedMappings,
+  w: { taxRates: Option[]; purchaseTaxRates: Option[]; incomeAccounts: Option[]; paymentAccounts: Option[]; costCenters: Option[] },
+  c: { clinics: { id: string; name: string }[]; taxes: { id: string; name: string; rate: number }[]; paymentModes: string[] },
+  uae: boolean,
+): { changes: Partial<SavedMappings>; filled: string[] } {
+  const filled: string[] = [];
+  const changes: Partial<SavedMappings> = {};
+  const only = <T>(list: T[]) => (list.length === 1 ? list[0] : undefined);
+  const name = (o: Option) => o.label.replace(/^[\d.]+\s*·\s*/, '').trim();
+
+  // The clinic's cost centre, when Wafeq has exactly one.
+  const cc = only(w.costCenters);
+  if (cc) {
+    const rows = [...saved.clinics];
+    let changed = false;
+    for (const clinic of c.clinics) {
+      const i = rows.findIndex((r) => r.cliniceaClinicId === clinic.id);
+      if (i >= 0 && rows[i].wafeqCostCenterId) continue;
+      const row = i >= 0 ? { ...rows[i], wafeqCostCenterId: cc.id } : { cliniceaClinicId: clinic.id, clinicName: clinic.name, wafeqCostCenterId: cc.id, wafeqBranchId: null, placeOfSupply: uae ? 'DUBAI' : undefined, enabled: true };
+      if (i >= 0) rows[i] = row;
+      else rows.push(row);
+      filled.push(`Clinic ${clinic.name} → cost centre ${cc.label}`);
+      changed = true;
+    }
+    if (changed) changes.clinics = rows;
+  }
+
+  // A sales tax whose rate matches exactly one Wafeq sales rate (5% → VAT on Sales; 0% has several).
+  const taxes = [...saved.taxes];
+  for (const t of c.taxes) {
+    if (taxes.some((s) => s.cliniceaTaxId === t.id)) continue;
+    const hit = only(w.taxRates.filter((r) => r.rate !== undefined && Number(r.rate) === Number(t.rate)));
+    if (!hit) continue;
+    taxes.push({ cliniceaTaxId: t.id, cliniceaName: t.name, ratePercent: Number(t.rate), wafeqTaxRateId: hit.id });
+    filled.push(`Tax ${t.name} → ${hit.label}`);
+  }
+  if (taxes.length > saved.taxes.length) changes.taxes = taxes;
+
+  // The default income account, when exactly one account is called "Sales".
+  if (!saved.income.some((i) => i.itemType === '*' && i.itemCategory === '*')) {
+    const sales = only(w.incomeAccounts.filter((a) => /^sales$/i.test(name(a))));
+    if (sales) {
+      changes.income = [...saved.income, { itemType: '*', itemCategory: '*', wafeqAccountId: sales.id }];
+      filled.push(`Default income → ${sales.label}`);
+    }
+  }
+
+  // Cash, when exactly one account is "Undeposited Funds" (where Wafeq receives money until banked).
+  const cashMode = c.paymentModes.find((m) => /^cash$/i.test(m.trim()));
+  if (cashMode && !saved.paymentModes.some((p) => p.paymentMode.toLowerCase() === cashMode.toLowerCase())) {
+    const und = only(w.paymentAccounts.filter((a) => /^undeposited funds$/i.test(name(a))));
+    if (und) {
+      changes.paymentModes = [...saved.paymentModes, { paymentMode: cashMode, wafeqAccountId: und.id }];
+      filled.push(`Payment mode ${cashMode} → ${und.label}`);
+    }
+  }
+
+  // Default purchase VAT: the one 5% purchase rate that is not reverse charge.
+  if (!saved.purchaseTaxes.some((p) => p.cliniceaTaxKey === '*')) {
+    const hit = only(w.purchaseTaxRates.filter((r) => Number(r.rate) === 5 && !/reverse/i.test(r.label)));
+    if (hit) {
+      changes.purchaseTaxes = [...saved.purchaseTaxes, { cliniceaTaxKey: '*', ratePercent: 5, wafeqTaxRateId: hit.id }];
+      filled.push(`Default purchase VAT → ${hit.label}`);
+    }
+  }
+  return { changes, filled };
+}

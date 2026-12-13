@@ -70,10 +70,10 @@ export function OverviewPage() {
                       <td>
                         <Link to={`/tenants/${row.id}`}>{row.name}</Link>
                       </td>
-                      <td>{row.status !== 'ACTIVE' ? <Badge status={row.status} /> : row.clinicea !== 'CONNECTED' || row.wafeq !== 'CONNECTED' ? <Badge status="ERROR" label={t('sync.connection')} /> : <Badge status={row.syncEnabled ? 'ACTIVE' : 'PAUSED'} label={row.syncEnabled ? t('sync.on') : t('sync.off')} />}</td>
+                      <td>{row.status !== 'ACTIVE' ? <Badge status={row.status} /> : row.clinicea === 'ERROR' || row.wafeq === 'ERROR' ? <Badge status="ERROR" label={t('sync.connection')} /> : row.clinicea !== 'CONNECTED' || row.wafeq !== 'CONNECTED' ? <Badge status="NOT_CONFIGURED" />  : <Badge status={row.syncEnabled ? 'ACTIVE' : 'PAUSED'} label={row.syncEnabled ? t('sync.on') : t('sync.off')} />}</td>
                       <td className="num">{row.pending}</td>
                       <td className="num">{row.failed ? <Link to={`/monitor?tenantId=${row.id}&status=FAILED,DEAD`}>{row.failed}</Link> : 0}</td>
-                      <td className="muted">{timeAgo(row.lastSuccessAt)}</td>
+                      <td className="muted nowrap">{timeAgo(row.lastSuccessAt)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -101,7 +101,7 @@ export function OverviewPage() {
                       </td>
                       <td className="muted small">
                         {r.tenant}
-                        <div className="cell-sub">{timeAgo(r.at)}</div>
+                        <div className="cell-sub nowrap">{timeAgo(r.at)}</div>
                       </td>
                     </tr>
                   ))}

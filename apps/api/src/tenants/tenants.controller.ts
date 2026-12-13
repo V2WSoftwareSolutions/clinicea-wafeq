@@ -11,6 +11,7 @@ import { PollingService } from '../sync/polling.service';
 import { InventoryService } from '../sync/inventory.service';
 import { isTimezone, snapshotDates } from '../sync/classify';
 import { GUID } from '../webhooks/webhooks.service';
+import { MappingService } from '../mapping/mapping.service';
 
 class CreateTenantDto {
   @IsString() @MinLength(2) @MaxLength(120) name!: string;
@@ -29,6 +30,10 @@ class UpdateTenantDto {
   @IsOptional() @IsEmail() contactEmail?: string;
   @IsOptional() @IsString() timezone?: string;
   @IsOptional() @Matches(/^[A-Z]{2}$/, { message: 'country must be a two-letter ISO code such as AE or SA' }) country?: string;
+}
+
+class BillRefDto {
+  @IsString() @MinLength(1) @MaxLength(100) ref!: string;
 }
 
 class StatusDto {
@@ -75,7 +80,16 @@ export class TenantsController {
     private readonly polling: PollingService,
     private readonly jobs: JobsService,
     private readonly inventory: InventoryService,
+    private readonly mappings: MappingService,
   ) {}
+
+  /** After a connection succeeds: save the obvious mappings (fills empty fields only) and say which. */
+  private async withAutoMap<T extends object>(tenantId: string, req: AuthedRequest | null, r: T): Promise<T & { autoMapped: string[] }> {
+    if ((r as { ok?: boolean }).ok === false) return { ...r, autoMapped: [] };
+    const filled = await this.mappings.autoMap(tenantId).catch(() => [] as string[]);
+    if (filled.length) await this.audit.record('mappings.auto_filled', { tenantId, actor: req ? actorOf(req) : undefined, details: { filled } });
+    return { ...r, autoMapped: filled };
+  }
 
   @Get()
   async list(@CurrentUser() user: AuthUser) {
@@ -116,7 +130,7 @@ export class TenantsController {
   @RequirePermission('view')
   async get(@Param('tenantId') tenantId: string) {
     const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, include: { settings: true } });
-    if (!t) throw new NotFoundException('Tenant not found');
+    if (!t) throw new NotFoundException('Clinic not found');
     return { ...t, connections: await this.connections.view(tenantId) };
   }
 
@@ -125,7 +139,7 @@ export class TenantsController {
   async update(@Param('tenantId') tenantId: string, @Body() dto: UpdateTenantDto, @Req() req: AuthedRequest) {
     if (dto.timezone !== undefined && !isTimezone(dto.timezone)) throw new BadRequestException(`Unknown timezone "${dto.timezone}". Use a name such as Asia/Dubai.`);
     const before = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
-    if (!before) throw new NotFoundException('Tenant not found');
+    if (!before) throw new NotFoundException('Clinic not found');
     const t = await this.prisma.tenant.update({ where: { id: tenantId }, data: { ...dto, trn: dto.trn === '' ? null : dto.trn } });
     let redated: Awaited<ReturnType<typeof redateSnapshots>> | undefined;
     if (dto.timezone && dto.timezone !== before.timezone) redated = await redateSnapshots(this.prisma, tenantId, dto.timezone);
@@ -196,14 +210,14 @@ export class TenantsController {
 
   @Put(':tenantId/connections/clinicea')
   @RequirePermission('configure')
-  setClinicea(@Param('tenantId') tenantId: string, @Body() dto: KeyDto, @Req() req: AuthedRequest) {
-    return this.connections.setClinicea(tenantId, dto.apiKey, actorOf(req));
+  async setClinicea(@Param('tenantId') tenantId: string, @Body() dto: KeyDto, @Req() req: AuthedRequest) {
+    return this.withAutoMap(tenantId, req, await this.connections.setClinicea(tenantId, dto.apiKey, actorOf(req)));
   }
 
   @Post(':tenantId/connections/clinicea/test')
   @RequirePermission('configure')
-  testClinicea(@Param('tenantId') tenantId: string) {
-    return this.connections.testClinicea(tenantId);
+  async testClinicea(@Param('tenantId') tenantId: string, @Req() req: AuthedRequest) {
+    return this.withAutoMap(tenantId, req, await this.connections.testClinicea(tenantId));
   }
 
   @Post(':tenantId/connections/clinicea/webhook-token')
@@ -214,20 +228,20 @@ export class TenantsController {
 
   @Put(':tenantId/connections/wafeq')
   @RequirePermission('configure')
-  setWafeq(@Param('tenantId') tenantId: string, @Body() dto: KeyDto, @Req() req: AuthedRequest) {
-    return this.connections.setWafeq(tenantId, dto.apiKey, dto.organizationId, actorOf(req));
+  async setWafeq(@Param('tenantId') tenantId: string, @Body() dto: KeyDto, @Req() req: AuthedRequest) {
+    return this.withAutoMap(tenantId, req, await this.connections.setWafeq(tenantId, dto.apiKey, dto.organizationId, actorOf(req)));
   }
 
   @Post(':tenantId/connections/wafeq/organization')
   @RequirePermission('configure')
-  selectOrg(@Param('tenantId') tenantId: string, @Body() dto: OrgDto, @Req() req: AuthedRequest) {
-    return this.connections.selectWafeqOrganization(tenantId, dto.organizationId, actorOf(req));
+  async selectOrg(@Param('tenantId') tenantId: string, @Body() dto: OrgDto, @Req() req: AuthedRequest) {
+    return this.withAutoMap(tenantId, req, await this.connections.selectWafeqOrganization(tenantId, dto.organizationId, actorOf(req)));
   }
 
   @Post(':tenantId/connections/wafeq/test')
   @RequirePermission('configure')
-  testWafeq(@Param('tenantId') tenantId: string) {
-    return this.connections.testWafeq(tenantId);
+  async testWafeq(@Param('tenantId') tenantId: string, @Req() req: AuthedRequest) {
+    return this.withAutoMap(tenantId, req, await this.connections.testWafeq(tenantId));
   }
 
   // ---------------- inventory valuation
@@ -268,6 +282,28 @@ export class TenantsController {
     await this.audit.record('sync.bill_requested', { tenantId, actor: actorOf(req), target: billId });
     const r = await this.jobs.enqueue(tenantId, 'BILL', billId, 'MANUAL');
     return { jobId: r.job.id, created: r.created };
+  }
+
+  /**
+   * Re-sync by what people know: an invoice number (INV/ADS/2026/33) or a Clinicea bill ID. A number
+   * is matched against bills already read from Clinicea (polling and webhooks store each one).
+   */
+  @Post(':tenantId/sync/bill')
+  @RequirePermission('operate')
+  async syncBillByRef(@Param('tenantId') tenantId: string, @Body() dto: BillRefDto, @Req() req: AuthedRequest) {
+    const ref = dto.ref.trim();
+    let billId = GUID.test(ref) ? ref : null;
+    if (!billId) {
+      const snap = await this.prisma.sourceSnapshot.findFirst({ where: { tenantId, kind: 'BILL', reference: ref }, select: { cliniceaId: true } });
+      const link = snap ? null : await this.prisma.externalLink.findFirst({ where: { tenantId, entityType: 'INVOICE', reference: ref }, select: { cliniceaId: true } });
+      billId = snap?.cliniceaId ?? link?.cliniceaId ?? null;
+    }
+    if (!billId || !GUID.test(billId)) {
+      throw new BadRequestException(`No bill "${ref}" has been read from Clinicea yet. Use Poll now first, or paste the Clinicea bill ID.`);
+    }
+    await this.audit.record('sync.bill_requested', { tenantId, actor: actorOf(req), target: billId, details: { ref } });
+    const r = await this.jobs.enqueue(tenantId, 'BILL', billId, 'MANUAL');
+    return { jobId: r.job.id, created: r.created, billId };
   }
 
   // ---------------- members

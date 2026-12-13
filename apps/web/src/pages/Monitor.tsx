@@ -168,7 +168,7 @@ export function MonitorPage() {
                         '—'
                       )}
                     </td>
-                    <td className="muted small" title={fmtDate(r.updatedAt)}>
+                    <td className="muted small nowrap" title={fmtDate(r.updatedAt)}>
                       {timeAgo(r.updatedAt)}
                       {r.status === 'PENDING' && new Date(r.nextRunAt) > new Date() && <div className="cell-sub">{t('nextTry', { when: timeAgo(r.nextRunAt) })}</div>}
                     </td>

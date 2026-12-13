@@ -94,9 +94,9 @@ export function Field({ label, hint, children, error }: { label: string; hint?: 
 
 export const Input = (p: InputHTMLAttributes<HTMLInputElement>) => <input className="input" {...p} />;
 
-export function Select({ options, placeholder, ...p }: SelectHTMLAttributes<HTMLSelectElement> & { options: { value: string; label: string }[]; placeholder?: string }) {
+export function Select({ options, placeholder, className, ...p }: SelectHTMLAttributes<HTMLSelectElement> & { options: { value: string; label: string }[]; placeholder?: string }) {
   return (
-    <select className="input" {...p}>
+    <select className={className ? `input ${className}` : 'input'} {...p}>
       {placeholder !== undefined && <option value="">{placeholder}</option>}
       {options.map((o) => (
         <option key={o.value} value={o.value}>
@@ -107,13 +107,21 @@ export function Select({ options, placeholder, ...p }: SelectHTMLAttributes<HTML
   );
 }
 
-export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: ReactNode; disabled?: boolean }) {
-  return (
+/** `hint` sits under the label (e.g. why the switch is disabled), never run into it. */
+export function Toggle({ checked, onChange, label, disabled, hint }: { checked: boolean; onChange: (v: boolean) => void; label: ReactNode; disabled?: boolean; hint?: ReactNode }) {
+  const control = (
     <label className={`toggle ${disabled ? 'disabled' : ''}`}>
       <input type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span className="toggle-track" />
       <span>{label}</span>
     </label>
+  );
+  if (!hint) return control;
+  return (
+    <div className="toggle-field">
+      {control}
+      <span className="field-hint">{hint}</span>
+    </div>
   );
 }
 

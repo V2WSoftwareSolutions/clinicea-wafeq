@@ -27,13 +27,13 @@ export class ConnectionsService {
 
   async clinicea(tenantId: string): Promise<CliniceaClient> {
     const c = await this.prisma.cliniceaConnection.findUnique({ where: { tenantId } });
-    if (!c?.apiKeyEnc) throw new SyncError('CONFIGURATION', 'CLINICEA_NOT_CONNECTED', 'Clinicea is not connected for this tenant');
+    if (!c?.apiKeyEnc) throw new SyncError('CONFIGURATION', 'CLINICEA_NOT_CONNECTED', 'Clinicea is not connected for this clinic yet');
     return new CliniceaClient(tenantId, this.crypto.decrypt(c.apiKeyEnc), this.limiter);
   }
 
   async wafeq(tenantId: string): Promise<WafeqClient> {
     const c = await this.prisma.wafeqConnection.findUnique({ where: { tenantId } });
-    if (!c?.apiKeyEnc) throw new SyncError('CONFIGURATION', 'WAFEQ_NOT_CONNECTED', 'Wafeq is not connected for this tenant');
+    if (!c?.apiKeyEnc) throw new SyncError('CONFIGURATION', 'WAFEQ_NOT_CONNECTED', 'Wafeq is not connected for this clinic yet');
     return new WafeqClient(tenantId, this.crypto.decrypt(c.apiKeyEnc), this.limiter, c.organizationId);
   }
 
@@ -274,7 +274,7 @@ export class ConnectionsService {
 
   private async ensureTenant(tenantId: string) {
     const t = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
-    if (!t) throw new NotFoundException('Tenant not found');
+    if (!t) throw new NotFoundException('Clinic not found');
     return t;
   }
 }

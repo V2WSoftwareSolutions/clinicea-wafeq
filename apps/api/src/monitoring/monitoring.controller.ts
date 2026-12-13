@@ -17,7 +17,7 @@ class DismissDto {
 function scope(user: AuthUser, tenantId?: string) {
   const ids = accessibleTenantIds(user);
   if (tenantId) {
-    if (ids && !ids.includes(tenantId)) throw new NotFoundException('Tenant not found');
+    if (ids && !ids.includes(tenantId)) throw new NotFoundException('Clinic not found');
     return { tenantId };
   }
   return ids ? { tenantId: { in: ids } } : {};
@@ -231,10 +231,10 @@ export class MonitoringController {
   async auditLog(@CurrentUser() user: AuthUser, @Query('tenantId') tenantId?: string, @Query('action') action?: string, @Query('page') page = '1') {
     const ids = accessibleTenantIds(user);
     const canSeeAudit = user.isSuperAdmin || user.memberships.some((m) => m.role === 'TENANT_ADMIN' && (!tenantId || m.tenantId === tenantId));
-    if (!canSeeAudit) throw new BadRequestException('Audit log is for Super Admins and Tenant Admins');
+    if (!canSeeAudit) throw new BadRequestException('The audit log is for Super Admins and Clinic Admins');
     const where: Record<string, unknown> = {};
     if (tenantId) {
-      if (ids && !ids.includes(tenantId)) throw new NotFoundException('Tenant not found');
+      if (ids && !ids.includes(tenantId)) throw new NotFoundException('Clinic not found');
       where.tenantId = tenantId;
     } else if (ids) {
       where.tenantId = { in: user.memberships.filter((m) => m.role === 'TENANT_ADMIN').map((m) => m.tenantId) };

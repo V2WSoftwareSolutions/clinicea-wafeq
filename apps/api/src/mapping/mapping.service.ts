@@ -5,6 +5,7 @@ import type { CliniceaBillItem, CliniceaVoucher } from '../integrations/clinicea
 import { ConnectionsService, wafeqLookupsKey } from '../integrations/connections.service';
 import {
   accountOption,
+  autoMappings,
   ClinicRowInput,
   costAccountOptions,
   inventoryAccountOptions,
@@ -69,7 +70,7 @@ export class MappingService {
   /** Replaces each list that is sent, in one transaction. */
   async replace(tenantId: string, dto: MappingsInput) {
     const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { country: true } });
-    if (!tenant) throw new NotFoundException('Tenant not found');
+    if (!tenant) throw new NotFoundException('Clinic not found');
     await this.prisma.$transaction(async (tx) => {
       if (dto.clinics) {
         await tx.clinicMapping.deleteMany({ where: { tenantId } });
@@ -104,6 +105,31 @@ export class MappingService {
    * for a few minutes per tenant; otherwise opening Mappings and Settings a few times used up the
    * tenant's Wafeq budget (shared with the sync). `fresh` skips the cache.
    */
+  /**
+   * Saves the mappings that have only one sensible answer, once both accounts are connected, so a
+   * typical clinic only has to pick accounts that are real choices. Fills empty fields only.
+   * Returns what was filled (empty when nothing was, or when a connection is missing).
+   */
+  async autoMap(tenantId: string): Promise<string[]> {
+    const conn = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { country: true, clinicea: { select: { status: true } }, wafeq: { select: { status: true } } } });
+    if (!conn || conn.clinicea?.status !== 'CONNECTED' || conn.wafeq?.status !== 'CONNECTED') return [];
+    const [saved, w, c] = await Promise.all([this.get(tenantId), this.wafeqLookups(tenantId), this.cliniceaLookups(tenantId)]);
+    const { changes, filled } = autoMappings(
+      {
+        clinics: saved.clinics.map((x) => ({ cliniceaClinicId: x.cliniceaClinicId, clinicName: x.clinicName, wafeqCostCenterId: x.wafeqCostCenterId, wafeqBranchId: x.wafeqBranchId, placeOfSupply: x.placeOfSupply ?? undefined, enabled: x.enabled })),
+        taxes: saved.taxes.map((x) => ({ cliniceaTaxId: x.cliniceaTaxId, cliniceaName: x.cliniceaName, ratePercent: x.ratePercent, wafeqTaxRateId: x.wafeqTaxRateId })),
+        income: saved.income.map((x) => ({ itemType: x.itemType, itemCategory: x.itemCategory, wafeqAccountId: x.wafeqAccountId })),
+        paymentModes: saved.paymentModes.map((x) => ({ paymentMode: x.paymentMode, wafeqAccountId: x.wafeqAccountId })),
+        purchaseTaxes: saved.purchaseTaxes.map((x) => ({ cliniceaTaxKey: x.cliniceaTaxKey, ratePercent: x.ratePercent, wafeqTaxRateId: x.wafeqTaxRateId })),
+      },
+      w,
+      c,
+      (conn.country ?? 'AE') === 'AE',
+    );
+    if (filled.length) await this.replace(tenantId, changes);
+    return filled;
+  }
+
   async wafeqLookups(tenantId: string, fresh = false) {
     const key = wafeqLookupsKey(tenantId);
     if (!fresh) {
@@ -133,7 +159,8 @@ export class MappingService {
       Promise.all([w.listTaxRates('PURCHASES'), w.listTaxRates('REVERSE_CHARGE')]).then((r) => r.flat()).catch(() => []),
     ]);
     return {
-      incomeAccounts: revenue.map(accountOption),
+      // Wafeq refuses heading accounts ("4 · Revenue") on invoice lines: offer posting accounts only.
+      incomeAccounts: revenue.filter((a) => a.is_posting !== false).map(accountOption),
       paymentAccounts: payment.map(accountOption),
       expenseAccounts: purchaseAccountOptions(expense, asset),
       inventoryAccounts: inventoryAccountOptions(asset),

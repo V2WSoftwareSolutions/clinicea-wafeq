@@ -62,9 +62,7 @@ export function AuditPage() {
                   <tr className="clickable" onClick={() => setOpen(open === r.id ? null : r.id)}>
                     <td className="muted small">{fmtDate(r.at)}</td>
                     <td>{r.actorEmail ? <span dir="ltr">{r.actorEmail}</span> : <span className="muted">{t('system')}</span>}</td>
-                    <td className="mono small">
-                      <span dir="ltr">{r.action}</span>
-                    </td>
+                    <td title={r.action}>{actionLabel(r.action)}</td>
                     <td>{r.tenantId ? names.get(r.tenantId) ?? '—' : '—'}</td>
                     <td className="truncate">{r.target && <span dir="ltr">{r.target}</span>}</td>
                   </tr>
@@ -84,4 +82,13 @@ export function AuditPage() {
       </Card>
     </div>
   );
+}
+
+/** "connection.clinicea.webhook_token_rotated" → "Connection · Clinicea webhook token rotated". The raw code shows on hover. */
+function actionLabel(action: string): string {
+  const [area, ...rest] = action.split('.');
+  const words = rest.join(' ').replace(/_/g, ' ');
+  const cap = (w: string) => w.charAt(0).toUpperCase() + w.slice(1);
+  const brand = (w: string) => w.replace(/wafeq/gi, 'Wafeq').replace(/clinicea/gi, 'Clinicea');
+  return words ? `${brand(cap(area))} · ${brand(words)}` : brand(cap(area));
 }

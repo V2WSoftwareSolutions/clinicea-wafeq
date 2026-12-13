@@ -62,7 +62,7 @@ export class AuthGuard implements CanActivate {
       }
       return true;
     }
-    if (!can(req.user, tenantId, 'view')) throw new NotFoundException('Tenant not found');
+    if (!can(req.user, tenantId, 'view')) throw new NotFoundException('Clinic not found');
     if (!can(req.user, tenantId, permission)) throw new ForbiddenException('Your role does not allow this action');
     return true;
   }

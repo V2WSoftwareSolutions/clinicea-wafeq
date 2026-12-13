@@ -110,10 +110,12 @@ export function ReconciliationPage() {
               <tbody>
                 {data.map((r) => (
                   <tr key={r.id} className="clickable" onClick={() => setOpen(r)}>
-                    <td>
+                    <td className="nowrap">
                       <bdi dir="ltr">{r.date.slice(0, 10)}</bdi>
                     </td>
-                    <td>{r.clinicName}</td>
+                    <td>
+                      <div className="ellipsis" title={r.clinicName}>{r.clinicName}</div>
+                    </td>
                     <td className="num">{fmtMoney(r.cliniceaBills)}</td>
                     <td className="num">{fmtMoney(r.wafeqInvoices)}</td>
                     <td className="num">

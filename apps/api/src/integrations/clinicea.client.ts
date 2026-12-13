@@ -61,7 +61,7 @@ export class CliniceaClient {
       { name: 'hour', limit: env().CLINICEA_PER_HOUR, windowMs: 3_600_000 },
     ]);
     if (!slot.ok) {
-      throw new SyncError('RATE_LIMITED', 'CLINICEA_BUDGET', 'Clinicea API budget for this tenant is used up for now', undefined, slot.waitMs);
+      throw new SyncError('RATE_LIMITED', 'CLINICEA_BUDGET', 'Clinicea API limit for this clinic is used up for now; it resumes automatically', undefined, slot.waitMs);
     }
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== '') qs.set(k, String(v));

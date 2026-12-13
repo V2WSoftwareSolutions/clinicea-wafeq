@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, Badge, Button, Card, Empty, Field, Input, PageHeader, Select, Tabs, Toggle } from '../components/ui';
 import { useT, type TFn } from '../i18n';
 import { api, fmtDate, fmtMoney, timeAgo } from '../lib/api';
@@ -64,13 +64,34 @@ function readinessLabel(t: TFn, key: string, fallback: string) {
   return s === `${NS}.${k}` ? fallback : s;
 }
 
+const TAB_IDS = ['setup', 'mappings', 'settings', 'users', 'tools'];
+const TAB_LABEL: Record<string, string> = { setup: 'tabConnections', mappings: 'tabMappings', settings: 'tabSettings', users: 'tabUsers', tools: 'tabTools' };
+/** Where each readiness item is fixed. "vat" is set in Wafeq itself. */
+const READINESS_TAB: Record<string, string> = {
+  clinicea: 'setup',
+  webhook: 'setup',
+  wafeq: 'setup',
+  clinics: 'mappings',
+  taxes: 'mappings',
+  income: 'mappings',
+  payments: 'mappings',
+  expenseDefault: 'mappings',
+  purchaseTaxDefault: 'mappings',
+  start: 'settings',
+  inventoryAccount: 'settings',
+  cogsAccount: 'settings',
+  inventoryPurchases: 'settings',
+};
+
 export function TenantDetailPage() {
   const t = useT(NS);
   const { tenantId = '' } = useParams();
   const { canConfigure, me } = useAuth();
   const { data: tenant, reload, error } = useApi<Tenant>(`/api/tenants/${tenantId}`);
   const { data: ready, reload: reloadReady } = useApi<Readiness>(`/api/tenants/${tenantId}/readiness`);
-  const [tab, setTab] = useState('setup');
+  const [params, setParams] = useSearchParams();
+  const tab = TAB_IDS.includes(params.get('tab') ?? '') ? (params.get('tab') as string) : 'setup';
+  const setTab = (id: string) => setParams((p) => (p.set('tab', id), p), { replace: true });
   const editable = canConfigure(tenantId);
   const refresh = () => {
     reload();
@@ -100,8 +121,8 @@ export function TenantDetailPage() {
           { id: 'tools', label: t('tabTools') },
         ]}
       />
-      {tab === 'setup' && <Setup tenant={tenant} ready={ready} editable={editable} onChange={refresh} />}
-      {tab === 'mappings' && <Mappings tenantId={tenant.id} editable={editable} syncPurchases={!!tenant.settings?.syncPurchases} uae={(tenant.country ?? 'AE') === 'AE'} onSaved={refresh} />}
+      {tab === 'setup' && <Setup tenant={tenant} ready={ready} editable={editable} onChange={refresh} onGo={setTab} />}
+      {tab === 'mappings' && <Mappings onGo={setTab} tenantId={tenant.id} editable={editable} syncPurchases={!!tenant.settings?.syncPurchases} uae={(tenant.country ?? 'AE') === 'AE'} onSaved={refresh} />}
       {tab === 'settings' && <SettingsTab tenant={tenant} ready={ready} editable={editable} superAdmin={!!me?.isSuperAdmin} onSaved={refresh} />}
       {tab === 'users' && <Users tenantId={tenant.id} editable={editable} />}
       {tab === 'tools' && <Tools tenantId={tenant.id} />}
@@ -109,9 +130,65 @@ export function TenantDetailPage() {
   );
 }
 
+// ---------------------------------------------------------------- readiness
+
+function ReadinessCard({ ready, onGo }: { ready: Readiness; onGo: (tab: string) => void }) {
+  const t = useT(NS);
+  const [open, setOpen] = useState(false);
+  const done = ready.items.filter((i) => i.ok).length;
+  const total = ready.items.length;
+  const firstTodo = ready.items.find((i) => !i.ok)?.key;
+  const list = (
+    <ul className="checklist">
+      {ready.items.map((i) => {
+        const to = READINESS_TAB[i.key];
+        return (
+          <li key={i.key} className={i.ok ? '' : `todo ${i.key === firstTodo ? 'next' : ''}`}>
+            <span className={`dot ${i.ok ? 'dot-ok' : 'dot-no'}`}>{i.ok ? '✓' : '·'}</span>
+            <span className={i.ok ? '' : i.key === firstTodo ? '' : 'muted'}>{readinessLabel(t, i.key, i.label)}</span>
+            {!i.ok &&
+              (to ? (
+                <button type="button" className="link-btn fix" onClick={() => onGo(to)}>
+                  {t('readinessGo', { tab: t(TAB_LABEL[to]) })} →
+                </button>
+              ) : (
+                <span className="fix muted small">{t('readinessInWafeq')}</span>
+              ))}
+          </li>
+        );
+      })}
+    </ul>
+  );
+  return (
+    <Card title={t('readinessTitle')} actions={ready.ready ? <Badge status="ACTIVE" label={t('readinessReady')} /> : <Badge status="PAUSED" label={t('readinessIncomplete')} />}>
+      {ready.ready ? (
+        <div className="stack">
+          <div className="row gap wrap">
+            <span>{t('readinessAllDone', { total })}</span>
+            <button type="button" className="link-btn" onClick={() => setOpen(!open)} aria-expanded={open}>
+              {open ? t('readinessHide') : t('readinessShow')}
+            </button>
+          </div>
+          {open && list}
+        </div>
+      ) : (
+        <div className="stack">
+          <div className="stack" style={{ gap: 6 }}>
+            <span className="small muted">{t('readinessProgress', { done, total })}</span>
+            <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={total} aria-valuenow={done}>
+              <span style={{ width: `${Math.round((done / Math.max(1, total)) * 100)}%` }} />
+            </div>
+          </div>
+          {list}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 // ---------------------------------------------------------------- connections
 
-function Setup({ tenant, ready, editable, onChange }: { tenant: Tenant; ready: Readiness | null; editable: boolean; onChange: () => void }) {
+function Setup({ tenant, ready, editable, onChange, onGo }: { tenant: Tenant; ready: Readiness | null; editable: boolean; onChange: () => void; onGo: (tab: string) => void }) {
   const t = useT(NS);
   const c = tenant.connections;
   const [cKey, setCKey] = useState('');
@@ -121,8 +198,11 @@ function Setup({ tenant, ready, editable, onChange }: { tenant: Tenant; ready: R
   const [msg, setMsg] = useState<{ tone: 'good' | 'bad'; text: string; warning?: string } | null>(null);
   const act = useAction();
 
-  const result = (r: TestResult, what: string) =>
+  const [autoMapped, setAutoMapped] = useState<string[]>([]);
+  const result = (r: TestResult & { autoMapped?: string[] }, what: string) => {
     setMsg(r.ok ? { tone: 'good', text: t('connConnected', { what }), warning: r.warning } : { tone: 'bad', text: t('connFailed', { what, error: r.error ?? '' }), warning: r.warning });
+    if (r.autoMapped?.length) setAutoMapped(r.autoMapped);
+  };
 
   const keyLast4 = (last4: string | null) =>
     last4 ? (
@@ -133,20 +213,25 @@ function Setup({ tenant, ready, editable, onChange }: { tenant: Tenant; ready: R
 
   return (
     <div className="stack">
-      {ready && (
-        <Card title={t('readinessTitle')} actions={ready.ready ? <Badge status="ACTIVE" label={t('readinessReady')} /> : <Badge status="PAUSED" label={t('readinessIncomplete')} />}>
-          <ul className="checklist">
-            {ready.items.map((i) => (
-              <li key={i.key}>
-                <span className={`dot ${i.ok ? 'dot-ok' : 'dot-no'}`}>{i.ok ? '✓' : '·'}</span>
-                <span className={i.ok ? '' : 'muted'}>{readinessLabel(t, i.key, i.label)}</span>
+      {ready && <ReadinessCard ready={ready} onGo={onGo} />}
+      {msg && <Alert tone={msg.tone}>{msg.text}</Alert>}
+      {msg?.warning && <Alert tone="warn">{msg.warning}</Alert>}
+      {autoMapped.length > 0 && (
+        <Alert tone="good">
+          <b>{t('autoMappedTitle')}</b>
+          <ul style={{ margin: '6px 0' }}>
+            {autoMapped.map((x) => (
+              <li key={x}>
+                <bdi dir="auto">{x}</bdi>
               </li>
             ))}
           </ul>
-        </Card>
+          {t('autoMappedRest')}{' '}
+          <button type="button" className="link-btn" onClick={() => onGo('mappings')}>
+            {t('readinessGo', { tab: t('tabMappings') })} →
+          </button>
+        </Alert>
       )}
-      {msg && <Alert tone={msg.tone}>{msg.text}</Alert>}
-      {msg?.warning && <Alert tone="warn">{msg.warning}</Alert>}
       {act.error && <Alert tone="bad">{act.error}</Alert>}
       <div className="grid grid-2">
         <Card title="Clinicea" actions={<Badge status={c.clinicea.status} />}>
@@ -359,21 +444,23 @@ interface CLook {
 }
 
 /** `uae`: place of supply (emirate) is a UAE VAT field, shown and sent only for UAE clinics. */
-function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantId: string; editable: boolean; syncPurchases: boolean; uae: boolean; onSaved: () => void }) {
+function Mappings({ tenantId, editable, syncPurchases, uae, onSaved, onGo }: { tenantId: string; editable: boolean; syncPurchases: boolean; uae: boolean; onSaved: () => void; onGo: (tab: string) => void }) {
   const t = useT(NS);
   const { data: saved, reload } = useApi<Mappings>(`/api/tenants/${tenantId}/mappings`);
   const w = useApi<WLook>(`/api/tenants/${tenantId}/lookups/wafeq`);
   const c = useApi<CLook>(`/api/tenants/${tenantId}/lookups/clinicea`);
   const [m, setM] = useState<Mappings | null>(null);
   const [okMsg, setOk] = useState(false);
+  /** Pre-filled values (key → value). Shown highlighted until saved; nothing is saved without the user. */
+  const [sug, setSug] = useState<Record<string, string>>({});
   const act = useAction();
 
   useEffect(() => {
-    if (!saved || !c.data) return;
+    if (!saved || !c.data || !w.data) return;
     const savedExpense = saved.expenseAccounts ?? [];
     const savedPurchaseTax = saved.purchaseTaxes ?? [];
     // Merge: every Clinicea clinic and tax appears, with what was saved for it.
-    setM({
+    const merged: Mappings = {
       clinics: c.data.clinics.map((x) => saved.clinics.find((s) => s.cliniceaClinicId === x.id) ?? { cliniceaClinicId: x.id, clinicName: x.name, wafeqCostCenterId: null, wafeqBranchId: null, placeOfSupply: uae ? 'DUBAI' : null, enabled: true }),
       taxes: [
         ...c.data.taxes.map((x) => saved.taxes.find((s) => s.cliniceaTaxId === x.id) ?? { cliniceaTaxId: x.id, cliniceaName: x.name, ratePercent: x.rate, wafeqTaxRateId: '' }),
@@ -386,10 +473,27 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
       purchaseTaxes: ['*', 'none', ...new Set([...(c.data.purchaseTaxes ?? []).map((x) => x.key), ...savedPurchaseTax.map((x) => x.cliniceaTaxKey)].filter((k) => k !== '*' && k !== 'none'))].map(
         (key) => savedPurchaseTax.find((x) => x.cliniceaTaxKey === key) ?? { cliniceaTaxKey: key, ratePercent: c.data!.purchaseTaxes?.find((x) => x.key === key)?.rate ?? 5, wafeqTaxRateId: '' },
       ),
-    });
-  }, [saved, c.data]);
+    };
+    const s = suggestMappings(merged, w.data, c.data);
+    setSug(s.marks);
+    setM(s.m);
+  }, [saved, c.data, w.data]);
 
-  if (w.error || c.error) return <Alert tone="warn">{t('mapConnectFirst', { error: w.error ?? c.error ?? '' })}</Alert>;
+  if (w.error || c.error)
+    return (
+      <Card>
+        <div className="stack" style={{ alignItems: 'flex-start' }}>
+          <div>
+            <strong>{t('mapConnectTitle')}</strong>
+            <div className="muted">{t('mapConnectBody')}</div>
+          </div>
+          <div className="small muted">{w.error ?? c.error}</div>
+          <Button variant="primary" onClick={() => onGo('setup')}>
+            {t('readinessGo', { tab: t('tabConnections') })}
+          </Button>
+        </div>
+      </Card>
+    );
   if (!m || !w.data) return <div className="muted">{t('mapLoading')}</div>;
   const L = w.data;
   const opts = (list: Opt[]) => list.map((o) => ({ value: o.id, label: o.label }));
@@ -424,6 +528,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
         },
       });
       setOk(true);
+      setSug({});
       setTimeout(() => setOk(false), 3000);
       reload();
       onSaved();
@@ -441,16 +546,21 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
   const setExpense = (i: number, wafeqAccountId: string) => setM({ ...m, expenseAccounts: m.expenseAccounts.map((y, j) => (j === i ? { ...y, wafeqAccountId } : y)) });
   const setPurchaseTax = (i: number, wafeqTaxRateId: string) => setM({ ...m, purchaseTaxes: m.purchaseTaxes.map((y, j) => (j === i ? { ...y, wafeqTaxRateId } : y)) });
 
+  /** Highlights a field still holding its pre-filled value. */
+  const hl = (key: string, value: string | null | undefined) => (sug[key] && sug[key] === value ? 'suggested' : undefined);
+  const sugCount = Object.keys(sug).length;
+
   return (
     <div className="stack">
       <Alert tone="info">{t('mapIntro')}</Alert>
+      {sugCount > 0 && editable && <Alert tone="warn">{t('mapSuggested', { count: sugCount })}</Alert>}
       <Card title={t('mapClinicsTitle')} pad={false}>
         <table className="table">
           <thead>
             <tr>
               <th>{t('mapClinicColClinic')}</th>
               <th>{t('mapClinicColCostCentre')}</th>
-              <th>{t('mapClinicColBranch')}</th>
+              {L.branches.length > 0 && <th>{t('mapClinicColBranch')}</th>}
               {uae && <th>{t('mapClinicColPlace')}</th>}
               <th>{t('mapClinicColSync')}</th>
             </tr>
@@ -460,11 +570,11 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
               <tr key={x.cliniceaClinicId}>
                 <td>{x.clinicName}</td>
                 <td>
-                  <Select disabled={!editable} value={x.wafeqCostCenterId ?? ''} placeholder={t('choose')} aria-label={t('mapClinicColCostCentre')} options={opts(L.costCenters)} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, wafeqCostCenterId: e.target.value } : y)) })} />
+                  <Select className={hl(`cc:${x.cliniceaClinicId}`, x.wafeqCostCenterId)} disabled={!editable} value={x.wafeqCostCenterId ?? ''} placeholder={t('choose')} aria-label={t('mapClinicColCostCentre')} options={opts(L.costCenters)} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, wafeqCostCenterId: e.target.value } : y)) })} />
                 </td>
-                <td>
+                {L.branches.length > 0 && <td>
                   <Select disabled={!editable} value={x.wafeqBranchId ?? ''} placeholder={t('none')} aria-label={t('mapClinicColBranch')} options={opts(L.branches)} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, wafeqBranchId: e.target.value } : y)) })} />
-                </td>
+                </td>}
                 {uae && (
                   <td>
                     <Select disabled={!editable} value={x.placeOfSupply || 'DUBAI'} aria-label={t('mapClinicColPlace')} options={emirates} onChange={(e) => setM({ ...m, clinics: m.clinics.map((y, j) => (j === i ? { ...y, placeOfSupply: e.target.value } : y)) })} />
@@ -499,7 +609,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
                 <td>{x.cliniceaName}</td>
                 <td className="num" dir="ltr">{x.ratePercent}%</td>
                 <td>
-                  <Select disabled={!editable} value={x.wafeqTaxRateId} placeholder={t('notMapped')} aria-label={t('mapTaxColWafeq')} options={opts(L.taxRates)} onChange={(e) => setM({ ...m, taxes: m.taxes.map((y, j) => (j === i ? { ...y, wafeqTaxRateId: e.target.value } : y)) })} />
+                  <Select className={hl(`tax:${x.cliniceaTaxId}`, x.wafeqTaxRateId)} disabled={!editable} value={x.wafeqTaxRateId} placeholder={t('notMapped')} aria-label={t('mapTaxColWafeq')} options={opts(L.taxRates)} onChange={(e) => setM({ ...m, taxes: m.taxes.map((y, j) => (j === i ? { ...y, wafeqTaxRateId: e.target.value } : y)) })} />
                   {rateWarn(x) && <div className="field-error">{rateWarn(x)}</div>}
                 </td>
               </tr>
@@ -529,7 +639,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
                     {x.itemType === '*' && x.itemCategory === '*' ? <span className="muted">{t('mapIncomeDefault')}</span> : <Input disabled={!editable} value={x.itemCategory === '*' ? '' : x.itemCategory} placeholder={t('any')} aria-label={t('mapIncomeColCategory')} onChange={(e) => setM({ ...m, income: m.income.map((y, j) => (j === i ? { ...y, itemCategory: e.target.value || '*' } : y)) })} />}
                   </td>
                   <td>
-                    <Select disabled={!editable} value={x.wafeqAccountId} placeholder={t('choose')} aria-label={t('mapIncomeColAccount')} options={opts(L.incomeAccounts)} onChange={(e) => setM({ ...m, income: m.income.map((y, j) => (j === i ? { ...y, wafeqAccountId: e.target.value } : y)) })} />
+                    <Select className={hl(`income:${x.itemType}|${x.itemCategory}`, x.wafeqAccountId)} disabled={!editable} value={x.wafeqAccountId} placeholder={t('choose')} aria-label={t('mapIncomeColAccount')} options={opts(L.incomeAccounts)} onChange={(e) => setM({ ...m, income: m.income.map((y, j) => (j === i ? { ...y, wafeqAccountId: e.target.value } : y)) })} />
                   </td>
                   <td>{editable && !(x.itemType === '*' && x.itemCategory === '*') && <Button size="sm" variant="ghost" aria-label={t('mapRemoveRule')} title={t('mapRemoveRule')} onClick={() => setM({ ...m, income: m.income.filter((_, j) => j !== i) })}>✕</Button>}</td>
                 </tr>
@@ -550,7 +660,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
                 <tr key={x.paymentMode}>
                   <td>{x.paymentMode}</td>
                   <td>
-                    <Select disabled={!editable} value={x.wafeqAccountId} placeholder={t('notMapped')} aria-label={t('mapPaymentColAccount')} options={opts(L.paymentAccounts)} onChange={(e) => setM({ ...m, paymentModes: m.paymentModes.map((y, j) => (j === i ? { ...y, wafeqAccountId: e.target.value } : y)) })} />
+                    <Select className={hl(`pay:${x.paymentMode}`, x.wafeqAccountId)} disabled={!editable} value={x.wafeqAccountId} placeholder={t('notMapped')} aria-label={t('mapPaymentColAccount')} options={opts(L.paymentAccounts)} onChange={(e) => setM({ ...m, paymentModes: m.paymentModes.map((y, j) => (j === i ? { ...y, wafeqAccountId: e.target.value } : y)) })} />
                   </td>
                 </tr>
               ))}
@@ -559,12 +669,8 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
         </Card>
       </div>
 
+      {syncPurchases ? (
       <Card title={t('mapPurchasesTitle')} pad={false}>
-        {!syncPurchases && (
-          <div className="card-body">
-            <span className="muted small">{t('mapPurchasesOff')}</span>
-          </div>
-        )}
         <div className="grid grid-2" style={{ gap: 0 }}>
           <div>
             <div className="card-body" style={{ paddingBlockEnd: 8 }}>
@@ -633,7 +739,7 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
                       <td>{info ? name : <span className="muted">{name}</span>}</td>
                       <td className="num" dir="ltr">{shownRate !== undefined ? `${shownRate}%` : '—'}</td>
                       <td>
-                        <Select disabled={!editable} value={x.wafeqTaxRateId} placeholder={t('notMapped')} aria-label={`${t('mapPurchaseTaxColWafeq')}: ${name}`} options={opts(purchaseRates)} onChange={(e) => setPurchaseTax(i, e.target.value)} />
+                        <Select className={hl(`ptax:${x.cliniceaTaxKey}`, x.wafeqTaxRateId)} disabled={!editable} value={x.wafeqTaxRateId} placeholder={t('notMapped')} aria-label={`${t('mapPurchaseTaxColWafeq')}: ${name}`} options={opts(purchaseRates)} onChange={(e) => setPurchaseTax(i, e.target.value)} />
                         {warn && <div className="field-error">{warn}</div>}
                       </td>
                     </tr>
@@ -644,6 +750,9 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
           </div>
         </div>
       </Card>
+      ) : (
+        <p className="muted small" style={{ margin: 0 }}>{t('mapPurchasesOff')}</p>
+      )}
       {act.error && <Alert tone="bad">{act.error}</Alert>}
       {okMsg && <Alert tone="good">{t('mapSaved')}</Alert>}
       {editable && (
@@ -656,6 +765,52 @@ function Mappings({ tenantId, editable, syncPurchases, uae, onSaved }: { tenantI
       )}
     </div>
   );
+}
+
+/**
+ * Pre-fills empty mappings with the obvious match, so a new clinic starts mostly done. Conservative:
+ * only an exact tax rate, a single cost centre, a sales account for the default income rule and a
+ * cash/undeposited account for Cash. "No VAT" and expense accounts are left to the accountant.
+ */
+function suggestMappings(m: Mappings, L: WLook, cl: CLook): { m: Mappings; marks: Record<string, string> } {
+  const marks: Record<string, string> = {};
+  const byRate = (list: Opt[], rate: number, prefer: RegExp) => {
+    const same = list.filter((o) => o.rate !== undefined && Number(o.rate) === Number(rate));
+    return (same.find((o) => prefer.test(o.label)) ?? (same.length === 1 ? same[0] : undefined))?.id;
+  };
+  const byName = (list: Opt[], re: RegExp) => list.find((o) => re.test(o.label))?.id;
+  const clinics = m.clinics.map((x) => {
+    if (x.wafeqCostCenterId || L.costCenters.length !== 1) return x;
+    marks[`cc:${x.cliniceaClinicId}`] = L.costCenters[0].id;
+    return { ...x, wafeqCostCenterId: L.costCenters[0].id };
+  });
+  const taxes = m.taxes.map((x) => {
+    const id = x.wafeqTaxRateId ? null : byRate(L.taxRates, x.ratePercent, /sale|output/i);
+    if (!id) return x;
+    marks[`tax:${x.cliniceaTaxId}`] = id;
+    return { ...x, wafeqTaxRateId: id };
+  });
+  const income = m.income.map((x) => {
+    const id = x.wafeqAccountId || !(x.itemType === '*' && x.itemCategory === '*') ? null : byName(L.incomeAccounts, /\bsales?\b/i) ?? byName(L.incomeAccounts, /revenue|income/i);
+    if (!id) return x;
+    marks[`income:*|*`] = id;
+    return { ...x, wafeqAccountId: id };
+  });
+  const paymentModes = m.paymentModes.map((x) => {
+    const id = x.wafeqAccountId || !/^cash$/i.test(x.paymentMode) ? null : byName(L.paymentAccounts, /undeposited/i) ?? byName(L.paymentAccounts, /\bcash\b/i);
+    if (!id) return x;
+    marks[`pay:${x.paymentMode}`] = id;
+    return { ...x, wafeqAccountId: id };
+  });
+  const purchaseTaxes = m.purchaseTaxes.map((x) => {
+    if (x.wafeqTaxRateId || x.cliniceaTaxKey === 'none') return x;
+    const rate = x.cliniceaTaxKey === '*' ? 5 : cl.purchaseTaxes?.find((p) => p.key === x.cliniceaTaxKey)?.rate ?? x.ratePercent;
+    const id = byRate(L.purchaseTaxRates ?? [], rate, /purchase|input/i);
+    if (!id) return x;
+    marks[`ptax:${x.cliniceaTaxKey}`] = id;
+    return { ...x, wafeqTaxRateId: id };
+  });
+  return { m: { ...m, clinics, taxes, income, paymentModes, purchaseTaxes }, marks };
 }
 
 // ---------------------------------------------------------------- settings
@@ -718,26 +873,19 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
       )}
       <Card title={t('setSyncTitle')}>
         <div className="stack">
-          <Toggle disabled={!editable || (!ready?.ready && !f.syncEnabled)} checked={f.syncEnabled} onChange={(v) => setF({ ...f, syncEnabled: v })} label={<b>{t('setSyncToggle')}</b>} />
-          {!ready?.ready && <span className="muted small">{t('setSyncNotReady')}</span>}
+          <Toggle
+            disabled={!editable || (!ready?.ready && !f.syncEnabled)}
+            checked={f.syncEnabled}
+            onChange={(v) => setF({ ...f, syncEnabled: v })}
+            label={<b>{t('setSyncToggle')}</b>}
+            hint={!ready?.ready ? t('setSyncNotReady') : undefined}
+          />
+          <Toggle disabled={!editable} checked={f.syncPurchases} onChange={(v) => setF({ ...f, syncPurchases: v })} label={t('setPurchases')} hint={t('setPurchasesHint')} />
+          <Toggle disabled={!editable} checked={f.finalizeInvoices} onChange={(v) => setF({ ...f, finalizeInvoices: v })} label={t('setFinalize')} />
           <div className="grid grid-3">
             <Field label={t('setStartDate')} hint={t('setStartDateHint')}>
               <Input type="date" disabled={!editable} value={f.syncStartDate} onChange={(e) => setF({ ...f, syncStartDate: e.target.value })} />
             </Field>
-            <Field label={t('setPollInterval')} hint={t('setPollIntervalHint')}>
-              <Input type="number" min={15} max={1440} disabled={!editable} value={f.pollIntervalMinutes} onChange={(e) => setF({ ...f, pollIntervalMinutes: Number(e.target.value) })} />
-            </Field>
-            <Field label={t('setTolerance')} hint={t('setToleranceHint')}>
-              <Input type="number" step="0.01" min={0} max={1} disabled={!editable} value={f.totalsTolerance} onChange={(e) => setF({ ...f, totalsTolerance: Number(e.target.value) })} />
-            </Field>
-          </div>
-          <Toggle disabled={!editable} checked={f.finalizeInvoices} onChange={(v) => setF({ ...f, finalizeInvoices: v })} label={t('setFinalize')} />
-          <Toggle disabled={!editable} checked={f.reissueOnEdit} onChange={(v) => setF({ ...f, reissueOnEdit: v })} label={t('setReissue')} />
-          <div className="field">
-            <Toggle disabled={!editable} checked={f.syncPurchases} onChange={(v) => setF({ ...f, syncPurchases: v })} label={t('setPurchases')} />
-            <span className="field-hint">{t('setPurchasesHint')}</span>
-          </div>
-          <div className="grid grid-3">
             <Field label={t('setTimezone')} hint={t('setTimezoneHint')}>
               <Select disabled={!editable} dir="ltr" value={tz} onChange={(e) => setTz(e.target.value)} options={zones} />
             </Field>
@@ -754,6 +902,20 @@ function SettingsTab({ tenant, ready, editable, superAdmin, onSaved }: { tenant:
               />
             </Field>
           </div>
+          <details className="more">
+            <summary>{t('setAdvanced')}</summary>
+            <div className="stack">
+              <Toggle disabled={!editable} checked={f.reissueOnEdit} onChange={(v) => setF({ ...f, reissueOnEdit: v })} label={t('setReissue')} />
+              <div className="grid grid-3">
+                <Field label={t('setPollInterval')} hint={t('setPollIntervalHint')}>
+                  <Input type="number" min={15} max={1440} disabled={!editable} value={f.pollIntervalMinutes} onChange={(e) => setF({ ...f, pollIntervalMinutes: Number(e.target.value) })} />
+                </Field>
+                <Field label={t('setTolerance')} hint={t('setToleranceHint')}>
+                  <Input type="number" step="0.01" min={0} max={1} disabled={!editable} value={f.totalsTolerance} onChange={(e) => setF({ ...f, totalsTolerance: Number(e.target.value) })} />
+                </Field>
+              </div>
+            </div>
+          </details>
           {editable && (
             <div>
               <Button variant="primary" disabled={act.busy} onClick={() => act.run(saveSync)}>
@@ -927,11 +1089,11 @@ function Tools({ tenantId }: { tenantId: string }) {
       <Card title={t('toolsResyncTitle')}>
         <div className="stack">
           <Field label={t('toolsBillId')} hint={t('toolsBillIdHint')}>
-            <Input dir="ltr" value={billId} onChange={(e) => setBillId(e.target.value.trim())} />
+            <Input dir="ltr" value={billId} placeholder="INV/ADS/2026/33" onChange={(e) => setBillId(e.target.value.trim())} />
           </Field>
           <div>
             <Button disabled={act.busy || !billId} onClick={() => act.run(async () => {
-              const r = await api<{ jobId: string; created: boolean }>(`/api/tenants/${tenantId}/sync/bill/${encodeURIComponent(billId)}`, { method: 'POST' });
+              const r = await api<{ jobId: string; created: boolean }>(`/api/tenants/${tenantId}/sync/bill`, { method: 'POST', body: { ref: billId } });
               setOut(r.created ? t('toolsQueued') : t('toolsAlreadyQueued'));
             })}>
               {t('toolsQueueSync')}
@@ -978,8 +1140,7 @@ function InventoryCard({ tenant, editable, onSaved }: { tenant: Tenant; editable
       <div className="stack">
         {act.error && <Alert tone="bad">{act.error}</Alert>}
         <div className="muted small">{t('invIntro')}</div>
-        <Toggle disabled={!editable || !s?.syncPurchases} checked={f.syncInventory} onChange={(v) => setF({ ...f, syncInventory: v })} label={<b>{t('invToggle')}</b>} />
-        {!s?.syncPurchases && <span className="muted small">{t('invNeedsPurchases')}</span>}
+        <Toggle disabled={!editable || !s?.syncPurchases} checked={f.syncInventory} onChange={(v) => setF({ ...f, syncInventory: v })} label={<b>{t('invToggle')}</b>} hint={!s?.syncPurchases ? t('invNeedsPurchases') : undefined} />
         <div className="grid grid-3">
           <Field label={t('invAccount')} hint={t('invAccountHint')}>
             <Select disabled={!editable} value={f.inventoryAccountId} placeholder={t('choose')} onChange={(e) => setF({ ...f, inventoryAccountId: e.target.value })} options={opts(accounts.data?.inventoryAccounts)} />
